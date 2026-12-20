@@ -1,5 +1,5 @@
 // Service worker : garde l'app disponible hors ligne et met en cache les couvertures.
-const VERSION = 'bd-v3';
+const VERSION = 'bd-v4';
 const SHELL = [
   './', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'vendor/zxing.min.js', 'icons/apple-touch-icon.png', 'icons/icon-192.png', 'icons/icon-512.png',
@@ -25,7 +25,7 @@ self.addEventListener('fetch', (e) => {
   // Fichiers de l'app : réseau d'abord (pour les mises à jour), cache si hors ligne.
   if (url.origin === self.location.origin) {
     e.respondWith(
-      fetch(req)
+      fetch(req, { cache: 'no-cache' })
         .then((res) => {
           const copy = res.clone();
           caches.open(VERSION).then((c) => c.put(req, copy));

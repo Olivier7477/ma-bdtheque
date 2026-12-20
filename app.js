@@ -892,5 +892,13 @@ $('#manual-form').addEventListener('submit', (e) => {
   if (!ISBN.validEAN13(v)) { $('#scan-msg').textContent = "Ce numéro n'est pas un ISBN valide."; return; }
   Scanner.close(); handleISBN(v);
 });
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator) {
+  // Nouvelle version publiée : on recharge l'app automatiquement.
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !S.reloading) { S.reloading = true; location.reload(); } });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
+    reg.update();
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update(); });
+  }).catch(() => {});
+}
 start().catch((err) => { view().innerHTML = `<div class="notice">Impossible d'ouvrir le stockage local : ${esc(err.message)}</div>`; });
