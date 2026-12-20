@@ -363,30 +363,63 @@ async function lookup(isbn) {
 }
 
 // ---------- Couvertures ----------
-const coverQueue = []; let coverBusy = false;
+// Ordre : photo prise par l'utilisateur, adresse déjà trouvée, puis Open Library, Amazon, et enfin Google Books.
+const coverQueue = [];
+const coverStage = new Map(); // id d'album → index de la source en cours d'essai
+function coverCandidates(a) {
+  const list = [`https://covers.openlibrary.org/b/isbn/${a.ean}-M.jpg?default=false`];
+  const i10 = ISBN.to10(a.ean);
+  if (i10) list.push(`https://images-na.ssl-images-amazon.com/images/P/${i10}.08.LZZZZZZZ.jpg`);
+  return list;
+}
 function coverSrc(a) {
+  if (a.coverPhoto) return a.coverPhoto;
   if (a.coverURL === '-') return '';
   if (a.coverURL) return a.coverURL;
-  if (a.ean) return `https://covers.openlibrary.org/b/isbn/${a.ean}-M.jpg?default=false`;
+  if (a.ean) return coverCandidates(a)[coverStage.get(a.id) || 0] || '';
   return '';
 }
 function coverHTML(a, big = false) {
   const src = coverSrc(a);
   const cls = `cover${big ? ' big' : ''}`;
-  if (!src) return `<div class="${cls} ph">${esc(a.tome != null ? 'T' + a.tome : '')}</div>`;
+  if (!src) return `<div class="${cls} ph" data-id="${esc(a.id)}">${esc(a.tome != null ? 'T' + a.tome : '')}</div>`;
   return `<img class="${cls}" loading="lazy" alt="" src="${esc(src)}" data-id="${esc(a.id)}">`;
 }
-// Couverture absente d'Open Library : on demande à Google Books, une à la fois.
+function coverFailed(img) {
+  const a = albumById(img.dataset.id);
+  if (!a || a.coverPhoto) return;
+  if (a.coverURL && a.coverURL !== '-') {
+    if (!navigator.onLine) return;
+    a.coverURL = ''; coverStage.delete(a.id); DB.put('albums', a);
+  }
+  const next = (coverStage.get(a.id) || 0) + 1;
+  const cands = a.ean ? coverCandidates(a) : [];
+  if (next < cands.length) { coverStage.set(a.id, next); img.src = cands[next]; return; }
+  const ph = document.createElement('div'); ph.className = img.className + ' ph'; ph.dataset.id = a.id; ph.textContent = a.tome != null ? 'T' + a.tome : '';
+  img.replaceWith(ph);
+  if (a.ean && !a.coverURL && !coverQueue.includes(a)) { coverQueue.push(a); pumpCovers(); }
+}
 document.addEventListener('error', (e) => {
   const img = e.target;
-  if (!(img instanceof HTMLImageElement) || !img.dataset.id) return;
-  const a = albumById(img.dataset.id);
-  const ph = document.createElement('div'); ph.className = img.className + ' ph'; ph.dataset.id = img.dataset.id; ph.textContent = a?.tome != null ? 'T' + a.tome : '';
-  img.replaceWith(ph);
-  if (!a) return;
-  if (a.coverURL && a.coverURL !== '-') { a.coverURL = ''; DB.put('albums', a); return; }
-  if (!a.coverURL && a.ean && !coverQueue.includes(a)) { coverQueue.push(a); pumpCovers(); }
+  if (img instanceof HTMLImageElement && img.dataset.id) coverFailed(img);
 }, true);
+// Amazon renvoie une image de 1 pixel quand il n'a pas la couverture.
+document.addEventListener('load', (e) => {
+  const img = e.target;
+  if (!(img instanceof HTMLImageElement) || !img.dataset.id) return;
+  if (img.naturalWidth < 20) { coverFailed(img); return; }
+  const a = albumById(img.dataset.id);
+  if (a && !a.coverPhoto && !a.coverURL && !img.src.startsWith('data:')) { a.coverURL = img.src; DB.put('albums', a); }
+}, true);
+
+async function setCoverPhoto(a, file) {
+  const bmp = await createImageBitmap(file);
+  const w = Math.min(500, bmp.width), h = Math.round((bmp.height * w) / bmp.width);
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  c.getContext('2d').drawImage(bmp, 0, 0, w, h);
+  a.coverPhoto = c.toDataURL('image/jpeg', 0.8);
+  await saveAlbum(a);
+}
 let coverWorkers = 0;
 function pumpCovers() {
   // trois recherches Google Books en parallèle au maximum
@@ -644,8 +677,19 @@ function renderAlbum(id) {
       ${a.isOwned ? '' : '<button class="btn" id="bought">Acheté</button>'}
       <a class="btn secondary" href="#/edit/${a.id}">Modifier</a>
     </div>
+    <div class="actions">
+      <label class="btn secondary small" for="cover-file">📷 ${a.coverPhoto ? 'Changer la photo de couverture' : 'Photographier la couverture'}</label>
+      ${a.coverPhoto ? '<button class="btn secondary small" id="cover-remove">Retirer la photo</button>' : ''}
+      <input type="file" id="cover-file" accept="image/*" capture="environment" hidden>
+    </div>
     <div class="list kv">${rows.map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join('')}</div>
     ${a.review ? `<h3 class="section-title">Mon avis</h3><div class="list" style="padding:12px">${esc(a.review)}</div>` : ''}`;
+  $('#cover-file').addEventListener('change', async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    try { await setCoverPhoto(a, f); toast('Couverture enregistrée'); } catch { toast("Impossible de lire cette photo"); }
+    renderAlbum(id);
+  });
+  $('#cover-remove')?.addEventListener('click', async () => { delete a.coverPhoto; await saveAlbum(a); renderAlbum(id); });
   $('#toggle-read').addEventListener('click', async () => { a.isRead = !a.isRead; await saveAlbum(a); renderAlbum(id); });
   $('#bought')?.addEventListener('click', async () => { await markBought(a); renderAlbum(id); });
 }
@@ -881,7 +925,7 @@ async function renderSettings() {
   });
   wireBackup(renderSettings);
   $('#retry-covers').addEventListener('click', async () => {
-    const list = S.albums.filter((a) => a.coverURL === '-'); list.forEach((a) => (a.coverURL = ''));
+    const list = S.albums.filter((a) => a.coverURL === '-'); list.forEach((a) => { a.coverURL = ''; coverStage.delete(a.id); });
     await DB.put('albums', list); toast(`${list.length} couverture(s) à rechercher en parcourant la collection`);
   });
   $('#wipe').addEventListener('click', async () => {
@@ -965,6 +1009,11 @@ async function start() {
   S.albums = await DB.all('albums');
   (await DB.all('series')).forEach((s) => S.series.set(s.name, s));
   S.albums.forEach((a) => seriesOf(a.seriesName));
+  if (!localStorage.getItem('coversV2')) { // nouvelle source (Amazon) : on réessaie les couvertures introuvables
+    const reset = S.albums.filter((x) => x.coverURL === '-'); reset.forEach((x) => (x.coverURL = ''));
+    if (reset.length) await DB.put('albums', reset);
+    localStorage.setItem('coversV2', '1');
+  }
   S.ready = true;
   route();
   if (S.albums.length) navigator.storage?.persist?.();
