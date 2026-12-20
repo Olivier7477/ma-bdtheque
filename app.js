@@ -522,7 +522,10 @@ function renderSeries(name) {
     <h3 class="section-title">Dans ma collection</h3>
     <div class="list">${s.owned.map(albumRow).join('') || '<div class="row muted">Aucun</div>'}</div>
     ${s.wished.length ? `<h3 class="section-title">Souhaits</h3><div class="list">${s.wished.map(albumRow).join('')}</div>` : ''}
+    <h3 class="section-title">Ajouter des tomes</h3>
+    <div id="addtomes"></div>
     <a class="btn block secondary" href="#/new/${encodeURIComponent(name)}">Ajouter un album à la main</a>`;
+  renderAddTomes(name);
   $('#sform').addEventListener('change', async (e) => {
     const f = e.currentTarget;
     s.info.totalVolumes = int(f.totalVolumes.value);
@@ -532,6 +535,92 @@ function renderSeries(name) {
     toast('Série enregistrée');
     renderSeries(name);
   });
+}
+
+// Tomes que l'on peut cocher depuis la fiche série : souhaits, nouveautés Google Books, trous de numérotation, tome suivant.
+S.seriesHits = new Map();
+function addTomeCandidates(name) {
+  const s = seriesList().find((x) => x.name === name);
+  if (!s) return [];
+  const ownedEAN = new Set(s.owned.map((a) => a.ean).filter(Boolean));
+  const ownedTomes = new Set(s.owned.map((a) => a.tome).filter((t) => t != null));
+  const out = []; const seenTomes = new Set(); const seenEAN = new Set();
+  for (const a of s.wished) {
+    out.push({ key: 'w:' + a.id, wishId: a.id, tome: a.tome, title: displayTitle(a), sub: 'Dans tes souhaits', cover: coverSrc(a), ean: a.ean });
+    if (a.tome != null) seenTomes.add(a.tome); if (a.ean) seenEAN.add(a.ean);
+  }
+  const hits = S.seriesHits.get(name)?.items || [];
+  for (const h of hits) {
+    if (ownedEAN.has(h.isbn) || seenEAN.has(h.isbn) || albumByEAN(h.isbn)) continue;
+    const m = splitSeries({ title: h.title, seriesName: '', tome: null });
+    const tome = m.tome ?? null;
+    if (tome != null && ownedTomes.has(tome)) continue; // déjà ce tome, sans doute une autre édition
+    seenEAN.add(h.isbn); if (tome != null) seenTomes.add(tome);
+    out.push({ key: 'g:' + h.isbn, tome, title: (m.seriesName && m.title) || h.title, sub: [frDate(h.date), h.publisher].filter(Boolean).join(' · '),
+      cover: h.cover, ean: h.isbn, hit: h });
+  }
+  const miss = missingTomes([...ownedTomes], s.info.totalVolumes);
+  const maxOwned = ownedTomes.size ? Math.max(...ownedTomes) : 0;
+  if (!s.info.isFinished && maxOwned && !miss.includes(maxOwned + 1)) miss.push(maxOwned + 1);
+  for (const t of miss) {
+    if (seenTomes.has(t)) continue;
+    out.push({ key: 't:' + t, tome: t, title: `Tome ${t}`, sub: t > maxOwned ? 'Tome suivant' : 'Manquant dans ta numérotation', cover: '' });
+  }
+  return out.sort((a, b) => (a.tome ?? 9999) - (b.tome ?? 9999));
+}
+
+function renderAddTomes(name) {
+  const box = $('#addtomes'); if (!box || decodeURIComponent(location.hash.split('/')[2] || '') !== name) return;
+  const state = S.seriesHits.get(name);
+  if (!state) {
+    S.seriesHits.set(name, { loading: true, items: [] });
+    searchReleases(name)
+      .then((items) => S.seriesHits.set(name, { items }))
+      .catch(() => S.seriesHits.set(name, { items: [], error: true }))
+      .finally(() => renderAddTomes(name));
+  }
+  const st = S.seriesHits.get(name);
+  const cands = addTomeCandidates(name);
+  box.innerHTML = `
+    ${st.loading ? '<p class="muted">Recherche des nouveaux tomes sur Google Books…</p>' : ''}
+    ${st.error ? '<p class="muted">Google Books ne répond pas pour le moment : seuls les numéros de tomes sont proposés.</p>' : ''}
+    ${cands.length ? `<div class="list">${cands.map((c) => `
+      <label class="row" style="cursor:pointer">
+        <input type="checkbox" data-key="${esc(c.key)}" style="transform:scale(1.4);margin:0 4px">
+        ${c.cover ? `<img class="cover" loading="lazy" alt="" src="${esc(c.cover)}">` : `<div class="cover ph">${c.tome != null ? 'T' + c.tome : ''}</div>`}
+        <div class="main"><div class="t">${esc(c.tome != null && !/^Tome \d+$/.test(c.title) ? `T${c.tome} · ${c.title}` : c.title)}</div><div class="s">${esc(c.sub)}</div></div>
+      </label>`).join('')}</div>
+      <div class="actions">
+        <button class="btn" id="add-owned" disabled>Ajouter à ma collection</button>
+        <button class="btn secondary" id="add-wish" disabled>En souhaits</button>
+      </div>` : (st.loading ? '' : '<p class="muted">Rien à ajouter pour cette série.</p>')}`;
+  const boxes = [...box.querySelectorAll('input[type=checkbox]')];
+  const sync = () => {
+    const n = boxes.filter((b) => b.checked).length;
+    const o = $('#add-owned'), w = $('#add-wish'); if (!o) return;
+    o.disabled = w.disabled = !n;
+    o.textContent = n ? `Ajouter à ma collection (${n})` : 'Ajouter à ma collection';
+  };
+  boxes.forEach((b) => b.addEventListener('change', sync));
+  const add = async (owned) => {
+    const chosen = boxes.filter((b) => b.checked).map((b) => cands.find((c) => c.key === b.dataset.key));
+    const s = seriesOf(name);
+    for (const c of chosen) {
+      if (c.wishId) { const a = albumById(c.wishId); if (owned) { a.isOwned = true; a.addedAt = new Date().toISOString(); } await saveAlbum(a); continue; }
+      const h = c.hit;
+      await saveAlbum(newAlbum({ seriesName: name, tome: c.tome, title: h ? c.title : '', ean: c.ean || '', isOwned: owned,
+        publisher: h?.publisher || (seriesList().find((x) => x.name === name)?.owned[0]?.publisher ?? ''), authors: h?.authors || '',
+        publicationDate: h?.date || null, coverURL: h?.cover || '' }));
+    }
+    if (chosen.length && owned && s.totalVolumes != null) {
+      const top = Math.max(...chosen.map((c) => c.tome ?? 0));
+      if (top > s.totalVolumes) { s.totalVolumes = top; await saveSeries(s); }
+    }
+    toast(`${chosen.length} tome(s) ajouté(s) ${owned ? 'à ta collection' : 'aux souhaits'}`);
+    const y = window.scrollY; renderSeries(name); window.scrollTo(0, y);
+  };
+  $('#add-owned')?.addEventListener('click', () => add(true));
+  $('#add-wish')?.addEventListener('click', () => add(false));
 }
 
 function renderAlbum(id) {
