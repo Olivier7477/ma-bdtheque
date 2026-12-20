@@ -1,4 +1,6 @@
 'use strict';
+// À augmenter à chaque mise en ligne (et VERSION dans sw.js).
+const APP_VERSION = '1.8';
 /* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
 
 // ---------- Utilitaires ----------
@@ -511,7 +513,7 @@ function renderAlbums() {
         : `<div class="empty">Aucun album ne correspond.</div>`;
     } else {
       const total = list.reduce((n, s) => n + s.owned.length, 0);
-      html = `<p class="muted">${list.length} séries · ${total} albums</p><div class="list">${list.map((s) => {
+      html = `<p class="muted">${list.length} séries · ${total} albums<span style="float:right">v${APP_VERSION}</span></p><div class="list">${list.map((s) => {
         const miss = missingTomes(s.owned.map((a) => a.tome), knownTotal(s.info)).length;
         return `<a class="row" href="#/series/${encodeURIComponent(s.name)}">${coverHTML(s.owned[0])}
           <div class="main"><div class="t">${esc(s.name)}</div><div class="s">${esc([...new Set(s.albums.map((a) => a.publisher).filter(Boolean))].join(', '))}</div></div>
@@ -1008,7 +1010,7 @@ async function renderSettings() {
     </div>
     <h3 class="section-title">Zone dangereuse</h3>
     <div class="list" style="padding:12px"><button class="btn block danger" id="wipe">Effacer toute la collection de cet appareil</button></div>
-    <p class="muted" style="text-align:center;margin-top:20px">Ma BDthèque · version web</p>`;
+    <p class="muted" style="text-align:center;margin-top:20px">Ma BDthèque · version ${APP_VERSION}</p>`;
   $('#file').addEventListener('change', async (e) => {
     const file = e.target.files[0]; if (!file) return;
     $('#import-result').textContent = 'Import en cours…';
