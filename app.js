@@ -378,14 +378,18 @@ document.addEventListener('error', (e) => {
   const img = e.target;
   if (!(img instanceof HTMLImageElement) || !img.dataset.id) return;
   const a = albumById(img.dataset.id);
-  const ph = document.createElement('div'); ph.className = img.className + ' ph'; ph.textContent = a?.tome != null ? 'T' + a.tome : '';
+  const ph = document.createElement('div'); ph.className = img.className + ' ph'; ph.dataset.id = img.dataset.id; ph.textContent = a?.tome != null ? 'T' + a.tome : '';
   img.replaceWith(ph);
   if (!a) return;
   if (a.coverURL && a.coverURL !== '-') { a.coverURL = ''; DB.put('albums', a); return; }
   if (!a.coverURL && a.ean && !coverQueue.includes(a)) { coverQueue.push(a); pumpCovers(); }
 }, true);
-async function pumpCovers() {
-  if (coverBusy) return; coverBusy = true;
+let coverWorkers = 0;
+function pumpCovers() {
+  // trois recherches Google Books en parallèle au maximum
+  while (coverWorkers < 3 && coverQueue.length) { coverWorkers++; coverWorker().finally(() => coverWorkers--); }
+}
+async function coverWorker() {
   while (coverQueue.length) {
     const a = coverQueue.shift();
     try {
@@ -393,10 +397,12 @@ async function pumpCovers() {
       const t = j.items?.[0]?.volumeInfo?.imageLinks?.thumbnail;
       a.coverURL = t ? t.replace('http://', 'https://').replace('&edge=curl', '') : '-';
       await DB.put('albums', a);
-    } catch { /* quota ou hors ligne : on réessaiera plus tard */ break; }
-    await new Promise((r) => setTimeout(r, 400));
+      if (t) document.querySelectorAll(`.ph[data-id="${a.id}"]`).forEach((ph) => {
+        const img = document.createElement('img'); img.className = ph.className.replace(' ph', ''); img.src = a.coverURL; img.alt = ''; ph.replaceWith(img);
+      });
+    } catch { coverQueue.length = 0; return; } // quota ou hors ligne : on réessaiera plus tard
+    await new Promise((r) => setTimeout(r, 150));
   }
-  coverBusy = false;
 }
 
 // ---------- Vues ----------
