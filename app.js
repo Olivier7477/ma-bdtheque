@@ -131,11 +131,13 @@ async function saveAlbum(a) {
   const s = seriesOf(a.seriesName);
   await DB.put('albums', a);
   await DB.put('series', s);
+  markChanged();
   S.releases = S.releases && { ...S.releases, stale: true };
 }
 async function deleteAlbum(a) {
   S.albums = S.albums.filter((x) => x.id !== a.id);
   await DB.del('albums', a.id);
+  markChanged();
 }
 const saveSeries = (s) => DB.put('series', s);
 
@@ -257,6 +259,7 @@ async function importCSV(text) {
   }
   await DB.put('albums', changed);
   await DB.put('series', [...S.series.values()]);
+  markChanged();
   return sum;
 }
 
@@ -405,6 +408,39 @@ async function coverWorker() {
   }
 }
 
+// ---------- Sauvegarde (fichier CSV, par ex. dans iCloud Drive) ----------
+const BACKUP_NAME = 'ma-bdtheque-sauvegarde.csv';
+function markChanged() { localStorage.setItem('lastChange', String(Date.now())); }
+const lastBackup = () => Number(localStorage.getItem('lastBackup') || 0);
+function backupDue() {
+  if (!S.albums.length) return false;
+  const changed = Number(localStorage.getItem('lastChange') || 0);
+  return changed > lastBackup() && Date.now() - lastBackup() > 7 * 864e5;
+}
+async function backup() {
+  const file = new File(['\uFEFF' + exportCSV()], BACKUP_NAME, { type: 'text/csv' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); }
+    catch (err) { if (err.name === 'AbortError') return false; throw err; }
+  } else {
+    const url = URL.createObjectURL(file); const link = document.createElement('a');
+    link.href = url; link.download = BACKUP_NAME; link.click(); setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+  localStorage.setItem('lastBackup', String(Date.now()));
+  return true;
+}
+function backupNotice() {
+  if (!backupDue()) return '';
+  const when = lastBackup() ? `Dernière sauvegarde le ${frDate(new Date(lastBackup()))}.` : "Aucune sauvegarde pour l'instant.";
+  return `<div class="notice">${when} Ta collection n'existe que sur cet iPhone : sauvegarde-la dans iCloud Drive.
+    <button class="btn block small" id="backup-now">Sauvegarder dans iCloud Drive</button></div>`;
+}
+function wireBackup(after) {
+  $('#backup-now')?.addEventListener('click', async () => {
+    try { if (await backup()) { toast('Sauvegarde faite ✅'); after?.(); } } catch (e) { toast('Sauvegarde impossible : ' + e.message); }
+  });
+}
+
 // ---------- Vues ----------
 const view = () => $('#view');
 function setChrome(title, { back = false, tab = '' } = {}) {
@@ -424,7 +460,7 @@ function renderAlbums() {
   setChrome('Albums', { tab: 'albums' });
   if (!S.albums.length) { view().innerHTML = emptyCollection(); return; }
   const cats = [...new Set(seriesList().map((s) => s.info.category))].sort();
-  view().innerHTML = `
+  view().innerHTML = `${backupNotice()}
     <input class="search" id="q" type="search" placeholder="Série, titre, auteur, éditeur, ISBN" value="${esc(S.filter.q)}">
     <div class="chips">${['', ...cats].map((c) => `<button class="chip${S.filter.cat === c ? ' on' : ''}" data-cat="${esc(c)}">${esc(c || 'Tout')}</button>`).join('')}</div>
     <div id="results"></div>`;
@@ -450,6 +486,7 @@ function renderAlbums() {
     $('#results').innerHTML = html;
   };
   draw();
+  wireBackup(renderAlbums);
   $('#q').addEventListener('input', (e) => { S.filter.q = e.target.value; draw(); });
   view().querySelectorAll('.chip').forEach((b) => b.addEventListener('click', () => {
     S.filter.cat = b.dataset.cat; view().querySelectorAll('.chip').forEach((x) => x.classList.toggle('on', x === b)); draw();
@@ -720,7 +757,7 @@ async function renderSettings() {
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   view().innerHTML = `
     ${standalone ? '' : `<div class="notice"><b>Installe l'app sur l'écran d'accueil</b> : bouton Partager de Safari › « Sur l'écran d'accueil ». Safari peut effacer les données d'un site ouvert dans un onglet et pas utilisé depuis quelques semaines, mais pas celles d'une app installée.</div>`}
-    <div class="notice ok">Ta collection est enregistrée uniquement sur cet appareil (${S.albums.length} albums)${persisted ? ', en stockage protégé' : ''}. Pense à exporter un CSV de temps en temps, comme sauvegarde.</div>
+    <div class="notice ok">Ta collection est enregistrée uniquement sur cet appareil (${S.albums.length} albums)${persisted ? ', en stockage protégé' : ''}. Sauvegarde-la régulièrement dans iCloud Drive (ci-dessous).</div>
     <h3 class="section-title">Importer</h3>
     <div class="list" style="padding:12px">
       <p style="margin-top:0">Choisis ton export Bubble (bubblebd.com › Paramètres de la collection › Exporter ma collection) ou un CSV exporté par cette app. Tu peux réimporter sans créer de doublons.</p>
@@ -728,9 +765,12 @@ async function renderSettings() {
       <input type="file" id="file" accept=".csv,text/csv,text/plain" hidden>
       <p id="import-result" class="muted"></p>
     </div>
-    <h3 class="section-title">Sauvegarder</h3>
+    <h3 class="section-title">Sauvegarde iCloud Drive</h3>
     <div class="list" style="padding:12px">
-      <button class="btn block secondary" id="export">Exporter la collection (CSV, format Bubble)</button>
+      <p style="margin-top:0">${lastBackup() ? `Dernière sauvegarde : ${esc(frDate(new Date(lastBackup())))}.` : 'Aucune sauvegarde pour le moment.'}
+        Dans la feuille de partage, choisis <b>Enregistrer dans Fichiers</b> › <b>iCloud Drive</b>, puis <b>Remplacer</b> s'il y a déjà une sauvegarde.
+        Pour restaurer, importe ce fichier ci-dessus.</p>
+      <button class="btn block" id="backup-now">Sauvegarder dans iCloud Drive</button>
     </div>
     <h3 class="section-title">Couvertures</h3>
     <div class="list" style="padding:12px">
@@ -750,15 +790,7 @@ async function renderSettings() {
     } catch (err) { $('#import-result').textContent = err.message; }
     e.target.value = '';
   });
-  $('#export').addEventListener('click', async () => {
-    const name = `ma-bdtheque-${new Date().toISOString().slice(0, 10)}.csv`;
-    const file = new File(['\uFEFF' + exportCSV()], name, { type: 'text/csv' });
-    if (navigator.canShare?.({ files: [file] })) {
-      try { await navigator.share({ files: [file], title: name }); return; } catch (err) { if (err.name === 'AbortError') return; }
-    }
-    const url = URL.createObjectURL(file); const link = document.createElement('a');
-    link.href = url; link.download = name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 5000);
-  });
+  wireBackup(renderSettings);
   $('#retry-covers').addEventListener('click', async () => {
     const list = S.albums.filter((a) => a.coverURL === '-'); list.forEach((a) => (a.coverURL = ''));
     await DB.put('albums', list); toast(`${list.length} couverture(s) à rechercher en parcourant la collection`);
