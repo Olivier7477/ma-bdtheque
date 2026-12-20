@@ -154,6 +154,8 @@ function seriesList() {
   }).sort((x, y) => fold(x.name).localeCompare(fold(y.name), 'fr'));
 }
 
+// Dernier tome connu : saisi à la main, ou trouvé en ligne (BnF, Open Library, Google Books).
+const knownTotal = (info) => Math.max(info.totalVolumes || 0, info.lastKnownTome || 0) || null;
 function missingTomes(ownedTomes, total) {
   const set = new Set(ownedTomes.filter((t) => t != null));
   if (!set.size) return [];
@@ -510,10 +512,10 @@ function renderAlbums() {
     } else {
       const total = list.reduce((n, s) => n + s.owned.length, 0);
       html = `<p class="muted">${list.length} séries · ${total} albums</p><div class="list">${list.map((s) => {
-        const miss = missingTomes(s.owned.map((a) => a.tome), s.info.totalVolumes).length;
+        const miss = missingTomes(s.owned.map((a) => a.tome), knownTotal(s.info)).length;
         return `<a class="row" href="#/series/${encodeURIComponent(s.name)}">${coverHTML(s.owned[0])}
           <div class="main"><div class="t">${esc(s.name)}</div><div class="s">${esc([...new Set(s.albums.map((a) => a.publisher).filter(Boolean))].join(', '))}</div></div>
-          <div class="end">${s.owned.length}${s.info.totalVolumes ? ' / ' + s.info.totalVolumes : ''}${miss ? `<br><span class="badge warn">${miss} manquant${miss > 1 ? 's' : ''}</span>` : ''}</div></a>`;
+          <div class="end">${s.owned.length}${knownTotal(s.info) ? ' / ' + knownTotal(s.info) : ''}${miss ? `<br><span class="badge warn">${miss} manquant${miss > 1 ? 's' : ''}</span>` : ''}</div></a>`;
       }).join('')}</div>`;
     }
     $('#results').innerHTML = html;
@@ -538,7 +540,7 @@ function renderSeries(name) {
   const s = seriesList().find((x) => x.name === name);
   if (!s) { location.hash = '#/albums'; return; }
   setChrome(name, { back: true, tab: 'albums' });
-  const miss = missingTomes(s.owned.map((a) => a.tome), s.info.totalVolumes);
+  const miss = missingTomes(s.owned.map((a) => a.tome), knownTotal(s.info));
   const read = s.owned.filter((a) => a.isRead).length;
   view().innerHTML = `
     <div class="detail-head">${coverHTML(s.owned[0] || s.albums[0], true)}<div>
@@ -584,15 +586,15 @@ function addTomeCandidates(name) {
   }
   const hits = S.seriesHits.get(name)?.items || [];
   for (const h of hits) {
-    if (ownedEAN.has(h.isbn) || seenEAN.has(h.isbn) || albumByEAN(h.isbn)) continue;
-    const m = splitSeries({ title: h.title, seriesName: '', tome: null });
-    const tome = m.tome ?? null;
+    if (h.isbn && (ownedEAN.has(h.isbn) || seenEAN.has(h.isbn) || albumByEAN(h.isbn))) continue;
+    const tome = h.tome ?? null;
+    if (tome != null && seenTomes.has(tome)) continue;
     if (tome != null && ownedTomes.has(tome)) continue; // déjà ce tome, sans doute une autre édition
-    seenEAN.add(h.isbn); if (tome != null) seenTomes.add(tome);
-    out.push({ key: 'g:' + h.isbn, tome, title: (m.seriesName && m.title) || h.title, sub: [frDate(h.date), h.publisher].filter(Boolean).join(' · '),
+    if (h.isbn) seenEAN.add(h.isbn); if (tome != null) seenTomes.add(tome);
+    out.push({ key: 'g:' + (h.isbn || 't' + tome), tome, title: h.title || `Tome ${tome}`, sub: [frDate(h.date), h.publisher].filter(Boolean).join(' · '),
       cover: h.cover, ean: h.isbn, hit: h });
   }
-  const miss = missingTomes([...ownedTomes], s.info.totalVolumes);
+  const miss = missingTomes([...ownedTomes], knownTotal(s.info));
   const maxOwned = ownedTomes.size ? Math.max(...ownedTomes) : 0;
   if (!s.info.isFinished && maxOwned && !miss.includes(maxOwned + 1)) miss.push(maxOwned + 1);
   for (const t of miss) {
@@ -607,16 +609,16 @@ function renderAddTomes(name) {
   const state = S.seriesHits.get(name);
   if (!state) {
     S.seriesHits.set(name, { loading: true, items: [] });
-    searchReleases(name)
-      .then((items) => S.seriesHits.set(name, { items }))
+    refreshSeriesVolumes(name)
       .catch(() => S.seriesHits.set(name, { items: [], error: true }))
       .finally(() => renderAddTomes(name));
   }
   const st = S.seriesHits.get(name);
   const cands = addTomeCandidates(name);
   box.innerHTML = `
-    ${st.loading ? '<p class="muted">Recherche des nouveaux tomes sur Google Books…</p>' : ''}
-    ${st.error ? '<p class="muted">Google Books ne répond pas pour le moment : seuls les numéros de tomes sont proposés.</p>' : ''}
+    ${st.loading ? '<p class="muted">Recherche des tomes parus (BnF, Open Library, Google Books)…</p>' : ''}
+    ${st.error ? '<p class="muted">Les catalogues en ligne ne répondent pas pour le moment : seuls les numéros de tomes sont proposés.</p>' : ''}
+    ${!st.loading && !st.error && st.items.length ? `<p class="muted">${st.items.length} tome(s) trouvé(s) en ligne, jusqu'au tome ${Math.max(...st.items.map((v) => v.tome))}.</p>` : ''}
     ${cands.length ? `<div class="list">${cands.map((c) => `
       <label class="row" style="cursor:pointer">
         <input type="checkbox" data-key="${esc(c.key)}" style="transform:scale(1.4);margin:0 4px">
@@ -641,7 +643,7 @@ function renderAddTomes(name) {
     for (const c of chosen) {
       if (c.wishId) { const a = albumById(c.wishId); if (owned) { a.isOwned = true; a.addedAt = new Date().toISOString(); } await saveAlbum(a); continue; }
       const h = c.hit;
-      await saveAlbum(newAlbum({ seriesName: name, tome: c.tome, title: h ? c.title : '', ean: c.ean || '', isOwned: owned,
+      await saveAlbum(newAlbum({ seriesName: name, tome: c.tome, title: h?.title || '', ean: c.ean || '', isOwned: owned,
         publisher: h?.publisher || (seriesList().find((x) => x.name === name)?.owned[0]?.publisher ?? ''), authors: h?.authors || '',
         publicationDate: h?.date || null, coverURL: h?.cover || '' }));
     }
@@ -763,15 +765,37 @@ function renderEditor(id, preset) {
 function renderMissing() {
   setChrome('Manquants', { tab: 'missing' });
   if (!S.albums.length) { view().innerHTML = emptyCollection(); return; }
-  const list = seriesList().map((s) => ({ s, miss: missingTomes(s.owned.map((a) => a.tome), s.info.totalVolumes) })).filter((x) => x.miss.length);
+  const list = seriesList().map((s) => ({ s, miss: missingTomes(s.owned.map((a) => a.tome), knownTotal(s.info)) })).filter((x) => x.miss.length);
   const total = list.reduce((n, x) => n + x.miss.length, 0);
+  const scan = S.missingScan;
+  const checked = seriesList().filter((x) => x.info.checkedAt).length;
   view().innerHTML = `
-    <p class="muted">Trous dans la numérotation de tes séries. Indique le nombre de tomes parus dans une série pour voir aussi les derniers tomes qui te manquent.</p>
+    <p class="muted">Trous dans la numérotation de tes séries, et derniers tomes parus que tu n'as pas encore. Les tomes parus sont cherchés sur la BnF, Open Library et Google Books (${checked} série(s) déjà vérifiée(s)).</p>
+    <button class="btn block" id="scan-missing"${scan?.running ? ' disabled' : ''}>${scan?.running ? `Recherche… ${scan.done}/${scan.total}` : 'Chercher les derniers tomes parus'}</button>
+    ${scan?.error ? `<div class="notice">${esc(scan.error)}</div>` : ''}
     ${list.length ? `<p class="muted">${total} tome(s) manquant(s) dans ${list.length} série(s)</p>
       <div class="list">${list.map(({ s, miss }) => `<a class="row" href="#/series/${encodeURIComponent(s.name)}">${coverHTML(s.owned[0])}
         <div class="main"><div class="t">${esc(s.name)}</div><div class="s">Tome${miss.length > 1 ? 's' : ''} ${esc(compactRanges(miss))}</div></div>
-        <div class="end">${s.owned.length}${s.info.totalVolumes ? ' / ' + s.info.totalVolumes : ''}</div></a>`).join('')}</div>`
+        <div class="end">${s.owned.length}${knownTotal(s.info) ? ' / ' + knownTotal(s.info) : ''}</div></a>`).join('')}</div>`
       : '<div class="empty">Aucun trou dans tes séries 👌</div>'}`;
+  $('#scan-missing').addEventListener('click', runMissingScan);
+}
+async function runMissingScan() {
+  // séries non terminées, en commençant par celles jamais vérifiées ou vérifiées il y a longtemps
+  const names = seriesList().filter((x) => x.owned.length && !x.info.isFinished)
+    .sort((a, b) => (a.info.checkedAt || '').localeCompare(b.info.checkedAt || '')).map((x) => x.name);
+  S.missingScan = { running: true, done: 0, total: names.length };
+  renderMissing();
+  let fails = 0;
+  for (const name of names) {
+    try { await refreshSeriesVolumes(name); fails = 0; } catch { fails++; }
+    S.missingScan.done++;
+    if (fails >= 5) { S.missingScan.error = 'Les catalogues en ligne ne répondent plus (hors ligne ou quota atteint). Réessaie plus tard : la recherche reprendra là où elle s\'est arrêtée.'; break; }
+    if (location.hash === '#/missing') { const b = $('#scan-missing'); if (b) b.textContent = `Recherche… ${S.missingScan.done}/${S.missingScan.total}`; }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  S.missingScan.running = false;
+  if (location.hash === '#/missing') renderMissing();
 }
 function compactRanges(nums) {
   const out = []; let i = 0;
@@ -788,6 +812,78 @@ function renderWishes() {
         <button class="btn small" data-buy="${a.id}">Acheté</button></div>`).join('')}</div>`
     : `<div class="empty">Ta liste de souhaits est vide.<br>Scanne un album en librairie, ou ajoute une nouveauté depuis l'onglet Sorties.</div>`;
   view().querySelectorAll('[data-buy]').forEach((b) => b.addEventListener('click', async () => { await markBought(albumById(b.dataset.buy)); renderWishes(); }));
+}
+
+// ---------- Tomes parus d'une série ----------
+const seriesKeyMatch = (title, name) => {
+  const t = fold(title).replace(/^(les aventures de|la|le|les|l')\s*/, ''), k = fold(name).replace(/^(les aventures de|la|le|les|l')\s*/, '');
+  return t.startsWith(k);
+};
+function volumeFrom(title, name) {
+  if (!seriesKeyMatch(title, name)) return null;
+  const m = splitSeries({ title, seriesName: '', tome: null });
+  if (m.tome == null || m.tome < 1 || m.tome > 300) return null;
+  return { tome: m.tome, title: m.title };
+}
+async function bnfVolumes(name) {
+  const q = encodeURIComponent(`bib.title all "${name}" and bib.doctype any "a"`);
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 10000);
+  try {
+    const r = await fetch(`https://catalogue.bnf.fr/api/SRU?version=1.2&operation=searchRetrieve&query=${q}&recordSchema=dublincore&maximumRecords=100`, { signal: ctl.signal });
+    const xml = new DOMParser().parseFromString(await r.text(), 'application/xml');
+    return [...xml.getElementsByTagNameNS('*', 'dc')].map((rec) => {
+      const get = (tag) => [...rec.getElementsByTagNameNS('*', tag)].map((n) => n.textContent.trim());
+      const title = (get('title')[0] || '').split(' / ')[0].trim();
+      const v = volumeFrom(title, name); if (!v) return null;
+      const isbnRaw = get('identifier').find((x) => /ISBN/i.test(x)) || '';
+      const isbn = ISBN.to13((isbnRaw.match(/[\d-]{10,17}X?/i) || [''])[0]);
+      return { ...v, isbn: /^\d{13}$/.test(isbn) ? isbn : '', date: normalizeDate(get('date')[0]),
+        publisher: (get('publisher')[0] || '').split(' : ').pop().trim(), authors: '', cover: '', source: 'BnF' };
+    }).filter(Boolean);
+  } finally { clearTimeout(t); }
+}
+async function openLibraryVolumes(name) {
+  const j = await fetchJSON(`https://openlibrary.org/search.json?title=${encodeURIComponent(name)}&fields=title,isbn,first_publish_year,publisher,author_name&limit=100`, 10000);
+  return (j.docs || []).map((d) => {
+    const v = volumeFrom(d.title || '', name); if (!v) return null;
+    const isbns = (d.isbn || []).map(ISBN.to13).filter((x) => /^97[89]\d{10}$/.test(x));
+    return { ...v, isbn: isbns.find((x) => /^97[89]2/.test(x)) || isbns[0] || '', date: d.first_publish_year ? `${d.first_publish_year}-01-01` : null,
+      publisher: (d.publisher || [])[0] || '', authors: (d.author_name || []).join(', '), cover: '', source: 'Open Library' };
+  }).filter(Boolean);
+}
+async function googleVolumes(name) {
+  const q = encodeURIComponent(`intitle:"${name}"`);
+  const pages = await Promise.all([0, 40].map((start) =>
+    fetchJSON(`https://www.googleapis.com/books/v1/volumes?q=${q}&langRestrict=fr&maxResults=40&startIndex=${start}&printType=books`).catch(() => ({}))));
+  return pages.flatMap((j) => j.items || []).map((it) => {
+    const x = it.volumeInfo || {};
+    const v = volumeFrom([x.title, x.subtitle].filter(Boolean).join(' - '), name) || volumeFrom(x.title || '', name); if (!v) return null;
+    return { ...v, isbn: (x.industryIdentifiers || []).find((i) => i.type === 'ISBN_13')?.identifier || '', date: normalizeDate(x.publishedDate),
+      publisher: x.publisher || '', authors: (x.authors || []).join(', '), cover: (x.imageLinks?.thumbnail || '').replace('http://', 'https://').replace('&edge=curl', ''), source: 'Google Books' };
+  }).filter(Boolean);
+}
+// Un résultat par numéro de tome, en complétant les champs d'une source par les autres.
+async function findSeriesVolumes(name) {
+  const res = await Promise.all([bnfVolumes, openLibraryVolumes, googleVolumes].map((f) => f(name).catch(() => null)));
+  if (res.every((r) => r === null)) throw new Error('Aucune source ne répond');
+  const byTome = new Map();
+  for (const v of res.flat().filter(Boolean)) {
+    const cur = byTome.get(v.tome);
+    if (!cur) { byTome.set(v.tome, { ...v, sources: [v.source] }); continue; }
+    for (const k of ['isbn', 'title', 'date', 'publisher', 'authors', 'cover']) if (!cur[k] && v[k]) cur[k] = v[k];
+    if (!cur.sources.includes(v.source)) cur.sources.push(v.source);
+  }
+  return [...byTome.values()].sort((a, b) => a.tome - b.tome);
+}
+async function refreshSeriesVolumes(name) {
+  const items = await findSeriesVolumes(name);
+  const info = seriesOf(name);
+  const top = items.length ? Math.max(...items.map((v) => v.tome)) : 0;
+  info.lastKnownTome = top || info.lastKnownTome || null;
+  info.checkedAt = new Date().toISOString();
+  await saveSeries(info);
+  S.seriesHits.set(name, { items });
+  return items;
 }
 
 async function searchReleases(seriesName) {
