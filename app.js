@@ -1,0 +1,858 @@
+'use strict';
+/* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
+
+// ---------- Utilitaires ----------
+const $ = (sel, root = document) => root.querySelector(sel);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fold = (s) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const euro = (n) => (n == null || isNaN(n) ? '' : n.toLocaleString('fr-FR', { style: 'currency', currency: 'EUR' }));
+const num = (s) => { if (s == null || s === '') return null; const v = parseFloat(String(s).replace(',', '.').replace('€', '').trim()); return isNaN(v) ? null : v; };
+const int = (s) => { const v = num(s); return v == null ? null : Math.trunc(v); };
+const checked = (s) => { const v = String(s ?? '').trim().toLowerCase(); return v !== '' && !['0', 'false', 'non', 'no', 'faux'].includes(v); };
+const year = (d) => (d ? String(d).slice(0, 4) : '');
+const frDate = (d) => { if (!d) return ''; const t = new Date(d); return isNaN(t) ? d : t.toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' }); };
+const CATEGORIES = ['BD', 'Mangas', 'Comics', 'Jeunesse', 'Autre'];
+const CONDITIONS = ['', 'Neuf', 'Très bon', 'Bon', 'Moyen', 'Abîmé'];
+
+function toast(msg, ms = 2600) {
+  const t = $('#toast'); t.textContent = msg; t.hidden = false;
+  clearTimeout(toast._t); toast._t = setTimeout(() => (t.hidden = true), ms);
+}
+
+function normalizeDate(s) {
+  s = String(s ?? '').trim();
+  if (!s) return null;
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/); if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/); if (m) return `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+  m = s.match(/^(\d{4})-(\d{2})$/); if (m) return `${m[1]}-${m[2]}-01`;
+  m = s.match(/(\d{4})/); if (m) return `${m[1]}-01-01`;
+  return null;
+}
+
+const ISBN = {
+  clean: (s) => String(s ?? '').replace(/[^0-9Xx]/g, '').toUpperCase(),
+  validEAN13(code) {
+    if (!/^\d{13}$/.test(code)) return false;
+    const d = [...code].map(Number);
+    const sum = d.slice(0, 12).reduce((a, x, i) => a + x * (i % 2 ? 3 : 1), 0);
+    return (10 - (sum % 10)) % 10 === d[12];
+  },
+  to13(s) {
+    s = ISBN.clean(s);
+    if (s.length !== 10) return s;
+    const core = '978' + s.slice(0, 9);
+    const sum = [...core].reduce((a, x, i) => a + Number(x) * (i % 2 ? 3 : 1), 0);
+    return core + ((10 - (sum % 10)) % 10);
+  },
+  to10(s) {
+    s = ISBN.clean(s);
+    if (s.length !== 13 || !s.startsWith('978')) return null;
+    const core = s.slice(3, 12);
+    const sum = [...core].reduce((a, x, i) => a + (10 - i) * Number(x), 0);
+    const c = (11 - (sum % 11)) % 11;
+    return core + (c === 10 ? 'X' : c);
+  },
+};
+
+// ---------- Stockage (IndexedDB) ----------
+const DB = {
+  db: null,
+  open() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open('bdtheque', 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        db.createObjectStore('albums', { keyPath: 'id' });
+        db.createObjectStore('series', { keyPath: 'name' });
+      };
+      req.onsuccess = () => { DB.db = req.result; resolve(); };
+      req.onerror = () => reject(req.error);
+    });
+  },
+  all(store) {
+    return new Promise((resolve, reject) => {
+      const r = DB.db.transaction(store).objectStore(store).getAll();
+      r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error);
+    });
+  },
+  put(store, items) {
+    items = Array.isArray(items) ? items : [items];
+    return new Promise((resolve, reject) => {
+      const tx = DB.db.transaction(store, 'readwrite');
+      const os = tx.objectStore(store);
+      items.forEach((i) => os.put(i));
+      tx.oncomplete = resolve; tx.onerror = () => reject(tx.error);
+    });
+  },
+  del(store, key) {
+    return new Promise((resolve, reject) => {
+      const tx = DB.db.transaction(store, 'readwrite');
+      tx.objectStore(store).delete(key);
+      tx.oncomplete = resolve; tx.onerror = () => reject(tx.error);
+    });
+  },
+  clear() {
+    return new Promise((resolve, reject) => {
+      const tx = DB.db.transaction(['albums', 'series'], 'readwrite');
+      tx.objectStore('albums').clear(); tx.objectStore('series').clear();
+      tx.oncomplete = resolve; tx.onerror = () => reject(tx.error);
+    });
+  },
+};
+
+// ---------- Données en mémoire ----------
+const S = { albums: [], series: new Map(), filter: { q: '', cat: '' }, releases: null };
+
+function seriesOf(name) {
+  let s = S.series.get(name);
+  if (!s) { s = { name, category: 'BD', totalVolumes: null, isFinished: false, rating: null, review: '' }; S.series.set(name, s); }
+  return s;
+}
+const albumById = (id) => S.albums.find((a) => a.id === id);
+const albumByEAN = (ean) => S.albums.find((a) => a.ean && a.ean === ean);
+const tomeSort = (a, b) => (a.tome ?? 9999) - (b.tome ?? 9999) || fold(a.title).localeCompare(fold(b.title));
+const displayTitle = (a) => a.title || (a.tome != null ? `Tome ${a.tome}` : a.seriesName || 'Sans titre');
+
+function newAlbum(fields = {}) {
+  return Object.assign({
+    id: uid(), seriesName: '', title: '', tome: null, ean: '', bubbleID: '', format: '', collectionName: '',
+    publisher: '', authors: '', publicationDate: null, price: null, addedAt: new Date().toISOString(),
+    isOwned: true, isRead: false, isSigned: false, isFirstEdition: false, isLimitedEdition: false,
+    isDigital: false, isForSale: false, lentTo: '', condition: '', purchasePrice: null, estimatedValue: null,
+    rating: null, review: '', coverURL: '',
+  }, fields);
+}
+
+async function saveAlbum(a) {
+  if (!a.seriesName) a.seriesName = a.title || 'Sans série';
+  const i = S.albums.findIndex((x) => x.id === a.id);
+  if (i >= 0) S.albums[i] = a; else S.albums.push(a);
+  const s = seriesOf(a.seriesName);
+  await DB.put('albums', a);
+  await DB.put('series', s);
+  S.releases = S.releases && { ...S.releases, stale: true };
+}
+async function deleteAlbum(a) {
+  S.albums = S.albums.filter((x) => x.id !== a.id);
+  await DB.del('albums', a.id);
+}
+const saveSeries = (s) => DB.put('series', s);
+
+function seriesList() {
+  const map = new Map();
+  for (const a of S.albums) {
+    if (!map.has(a.seriesName)) map.set(a.seriesName, []);
+    map.get(a.seriesName).push(a);
+  }
+  return [...map.entries()].map(([name, albums]) => {
+    albums.sort(tomeSort);
+    const owned = albums.filter((a) => a.isOwned);
+    return { info: seriesOf(name), name, albums, owned, wished: albums.filter((a) => !a.isOwned) };
+  }).sort((x, y) => fold(x.name).localeCompare(fold(y.name), 'fr'));
+}
+
+function missingTomes(ownedTomes, total) {
+  const set = new Set(ownedTomes.filter((t) => t != null));
+  if (!set.size) return [];
+  const upper = Math.max(Math.max(...set), total || 0);
+  const out = [];
+  for (let i = 1; i <= upper; i++) if (!set.has(i)) out.push(i);
+  return out;
+}
+
+// ---------- CSV (format Bubble) ----------
+const COL = {
+  series: 'Titre de la série', format: 'Type', collection: 'Collection', category: 'Catégory', categoryAlt: 'Catégorie',
+  title: "Titre de l'album", ean: 'EAN', bubbleID: 'Identifiant Bubble', tome: 'Tome', pub: 'Date de publication',
+  publisher: 'Editeur', authors: 'Auteurs', price: 'Prix', added: "Date d'ajout", owned: 'Dans ma collection', read: 'Lu',
+  signed: 'Dédicacé', first: 'Edition originale', lent: 'Prété à', head: 'Tirage de tête', limited: 'Série limitée',
+  digital: 'Version numérique', sale: 'A vendre', numbering: 'Numérotation', purchase: "Prix d'achat", value: 'Cote',
+  cond: 'Etat', rating: "Ma note de l'album", review: "Mon avis de l'album", sRating: 'Ma note de la série', sReview: 'Mon avis de la série',
+};
+const EXPORT_HEADERS = [COL.series, COL.format, COL.collection, COL.category, COL.title, COL.ean, COL.bubbleID, COL.tome, COL.pub,
+  COL.publisher, COL.authors, COL.price, COL.added, COL.owned, COL.read, COL.signed, COL.first, COL.lent, COL.head, COL.limited,
+  COL.digital, COL.sale, COL.numbering, COL.purchase, COL.value, COL.cond, COL.rating, COL.review, COL.sRating, COL.sReview];
+
+function parseCSV(text) {
+  text = text.replace(/^\uFEFF/, '');
+  const firstLine = text.split(/\r?\n/, 1)[0];
+  const delim = (firstLine.match(/;/g) || []).length >= (firstLine.match(/,/g) || []).length ? ';' : ',';
+  const rows = []; let row = []; let field = ''; let q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"') { if (text[i + 1] === '"') { field += '"'; i++; } else q = false; }
+      else field += c;
+    } else if (c === '"') q = true;
+    else if (c === delim) { row.push(field); field = ''; }
+    else if (c === '\n' || c === '\r') {
+      if (c === '\r' && text[i + 1] === '\n') i++;
+      row.push(field); rows.push(row); row = []; field = '';
+    } else field += c;
+  }
+  if (field !== '' || row.length) { row.push(field); rows.push(row); }
+  return rows.filter((r) => r.some((f) => f.trim() !== ''));
+}
+
+const csvField = (v) => { v = String(v ?? ''); return /[";\n\r]/.test(v) || v === '' ? `"${v.replace(/"/g, '""')}"` : `"${v}"`; };
+
+function categoryOf(raw) {
+  const f = fold(raw);
+  if (!f) return 'BD';
+  if (f.startsWith('manga')) return 'Mangas';
+  if (f.startsWith('comic')) return 'Comics';
+  if (f.startsWith('jeunesse')) return 'Jeunesse';
+  if (f === 'bd' || f.startsWith('bande')) return 'BD';
+  return CATEGORIES.find((c) => fold(c) === f) || raw;
+}
+
+async function importCSV(text) {
+  const rows = parseCSV(text);
+  if (!rows.length) throw new Error('Le fichier est vide.');
+  const idx = {}; rows[0].forEach((h, i) => (idx[h.trim()] = i));
+  if (idx[COL.series] == null && idx[COL.ean] == null) throw new Error("Ce fichier ne ressemble pas à un export Bubble : colonnes « Titre de la série » ou « EAN » introuvables.");
+  const byBubble = new Map(), byEAN = new Map();
+  S.albums.forEach((a) => { if (a.bubbleID) byBubble.set(a.bubbleID, a); if (a.ean) byEAN.set(a.ean, a); });
+  const knownSeries = new Map([...S.series.keys()].map((n) => [fold(n), n]));
+  const sum = { created: 0, updated: 0, wish: 0, series: 0 };
+  const changed = [];
+
+  for (const r of rows.slice(1)) {
+    const v = (k) => (idx[k] != null && idx[k] < r.length ? r[idx[k]].trim() : '');
+    const title = v(COL.title), ean = v(COL.ean).replace(/\D/g, ''), bubbleID = v(COL.bubbleID);
+    let seriesName = v(COL.series);
+    if (!seriesName && !title && !ean) continue;
+    if (!seriesName) seriesName = title || 'Sans série';
+    const key = fold(seriesName);
+    if (knownSeries.has(key)) seriesName = knownSeries.get(key);
+    else { knownSeries.set(key, seriesName); sum.series++; }
+    const s = seriesOf(seriesName);
+    const cat = v(COL.category) || v(COL.categoryAlt);
+    if (cat) s.category = categoryOf(cat);
+    const sr = int(v(COL.sRating)); if (sr != null) s.rating = sr;
+    if (v(COL.sReview)) s.review = v(COL.sReview);
+
+    let a = (bubbleID && byBubble.get(bubbleID)) || null;
+    if (!a && ean) { const e = byEAN.get(ean); if (e && (!bubbleID || !e.bubbleID)) a = e; }
+    if (a) sum.updated++; else { a = newAlbum(); sum.created++; }
+
+    Object.assign(a, {
+      seriesName, title, ean, format: v(COL.format), collectionName: v(COL.collection),
+      tome: int(v(COL.tome)), publicationDate: normalizeDate(v(COL.pub)), publisher: v(COL.publisher),
+      authors: v(COL.authors).split(',').map((x) => x.trim()).filter(Boolean).join(', '),
+      price: num(v(COL.price)), isOwned: idx[COL.owned] == null ? true : checked(v(COL.owned)),
+      isRead: checked(v(COL.read)), isSigned: checked(v(COL.signed)), isFirstEdition: checked(v(COL.first)),
+      lentTo: v(COL.lent), isLimitedEdition: checked(v(COL.head)) || checked(v(COL.limited)),
+      isDigital: checked(v(COL.digital)), isForSale: checked(v(COL.sale)), purchasePrice: num(v(COL.purchase)),
+      estimatedValue: num(v(COL.value)), condition: v(COL.cond), rating: int(v(COL.rating)), review: v(COL.review),
+    });
+    if (bubbleID) a.bubbleID = bubbleID;
+    const added = normalizeDate(v(COL.added)); if (added) a.addedAt = new Date(added).toISOString();
+    if (!a.isOwned) sum.wish++;
+    if (!S.albums.includes(a)) S.albums.push(a);
+    if (a.bubbleID) byBubble.set(a.bubbleID, a);
+    if (a.ean) byEAN.set(a.ean, a);
+    changed.push(a);
+  }
+  await DB.put('albums', changed);
+  await DB.put('series', [...S.series.values()]);
+  return sum;
+}
+
+function exportCSV() {
+  const iso = (d) => (d ? new Date(d).toISOString() : '');
+  const n2 = (n) => (n == null ? '' : n.toFixed(2));
+  const ck = (b) => (b ? '✓' : '');
+  const lines = [EXPORT_HEADERS.map(csvField).join(';')];
+  const sorted = [...S.albums].sort((a, b) => fold(a.seriesName).localeCompare(fold(b.seriesName), 'fr') || tomeSort(a, b));
+  for (const a of sorted) {
+    const s = seriesOf(a.seriesName);
+    lines.push([a.seriesName, a.format, a.collectionName, s.category, a.title, a.ean, a.bubbleID, a.tome ?? '', iso(a.publicationDate),
+      a.publisher, a.authors.replace(/, /g, ','), n2(a.price), iso(a.addedAt), ck(a.isOwned), ck(a.isRead), ck(a.isSigned),
+      ck(a.isFirstEdition), a.lentTo, ck(a.isLimitedEdition), '', ck(a.isDigital), ck(a.isForSale), '', n2(a.purchasePrice),
+      n2(a.estimatedValue), a.condition, a.rating ?? '', a.review, s.rating ?? '', s.review].map(csvField).join(';'));
+  }
+  return lines.join('\n') + '\n';
+}
+
+// ---------- Fiches en ligne (BnF, Open Library, Google Books) ----------
+function splitSeries(m) {
+  if (m.seriesName) return m;
+  const pats = [
+    /^(.+?)\.\s*(\d{1,3})\s*,\s*(.+)$/i,
+    /^(.+?)\s*[-–,]\s*(?:tome|t\.?|vol\.?|volume)\s*(\d{1,3})\s*[-–:,.]?\s*(.*)$/i,
+    /^(.+?)\s+(?:tome|t|vol\.?)\s*0*(\d{1,3})\s*[-–:,.]?\s*(.*)$/i,
+  ];
+  for (const p of pats) {
+    const x = m.title.match(p);
+    if (x) { m.seriesName = x[1].trim(); m.tome = parseInt(x[2], 10); m.title = (x[3] || '').trim(); return m; }
+  }
+  return m;
+}
+
+async function fetchJSON(url, ms = 8000) {
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms);
+  try { const r = await fetch(url, { signal: ctl.signal }); if (!r.ok) throw new Error(r.status); return await r.json(); }
+  finally { clearTimeout(t); }
+}
+
+async function fromBnF(isbn) {
+  const q = encodeURIComponent(`bib.isbn adj "${isbn}"`);
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 8000);
+  try {
+    const r = await fetch(`https://catalogue.bnf.fr/api/SRU?version=1.2&operation=searchRetrieve&query=${q}&recordSchema=dublincore&maximumRecords=1`, { signal: ctl.signal });
+    const xml = new DOMParser().parseFromString(await r.text(), 'application/xml');
+    const get = (tag) => [...xml.getElementsByTagNameNS('*', tag)].map((n) => n.textContent.trim()).filter(Boolean);
+    const titles = get('title'); if (!titles.length) return null;
+    const creator = (raw) => {
+      let s = raw.split(' (')[0].split('. ')[0];
+      const p = s.split(', '); return (p.length === 2 ? `${p[1]} ${p[0]}` : s).trim();
+    };
+    const pub = get('publisher')[0] || '';
+    return splitSeries({
+      source: 'BnF', title: titles[0].split(' / ')[0].trim(), seriesName: '', tome: null,
+      authors: get('creator').map(creator).filter(Boolean).join(', '),
+      publisher: pub.split(' : ').pop().trim(), publicationDate: normalizeDate(get('date')[0]), cover: '',
+    });
+  } finally { clearTimeout(t); }
+}
+
+async function fromOpenLibrary(isbn) {
+  const j = await fetchJSON(`https://openlibrary.org/api/books?bibkeys=ISBN:${isbn}&format=json&jscmd=data`);
+  const b = j[`ISBN:${isbn}`]; if (!b || !b.title) return null;
+  return splitSeries({
+    source: 'Open Library', title: b.title, seriesName: '', tome: null,
+    authors: (b.authors || []).map((x) => x.name).join(', '), publisher: (b.publishers || [])[0]?.name || '',
+    publicationDate: normalizeDate(b.publish_date), cover: b.cover?.large || b.cover?.medium || '',
+  });
+}
+
+async function fromGoogle(isbn) {
+  const j = await fetchJSON(`https://www.googleapis.com/books/v1/volumes?q=isbn:${isbn}`);
+  const v = j.items?.[0]?.volumeInfo; if (!v) return null;
+  const title = [v.title, v.subtitle].filter(Boolean).join(' - ');
+  return splitSeries({
+    source: 'Google Books', title, seriesName: '', tome: null, authors: (v.authors || []).join(', '),
+    publisher: v.publisher || '', publicationDate: normalizeDate(v.publishedDate), price: null,
+    cover: (v.imageLinks?.thumbnail || '').replace('http://', 'https://').replace('&edge=curl', ''),
+  });
+}
+
+async function lookup(isbn) {
+  const tries = [fromBnF, fromOpenLibrary, fromGoogle].map((f) => f(isbn).catch(() => null));
+  const res = (await Promise.all(tries)).filter(Boolean);
+  if (!res.length) return null;
+  const pick = (k) => res.map((r) => r[k]).find((x) => x != null && x !== '');
+  const m = { ean: isbn, seriesName: pick('seriesName') || '', tome: pick('tome') ?? null, title: '', authors: pick('authors') || '',
+    publisher: pick('publisher') || '', publicationDate: pick('publicationDate') || null, cover: pick('cover') || '',
+    sources: res.map((r) => r.source) };
+  // le titre qui va avec la série retenue
+  const withSeries = res.find((r) => r.seriesName === m.seriesName) || res[0];
+  m.title = withSeries.title;
+  // rattacher à une série déjà présente
+  const known = [...S.series.keys()];
+  const hit = known.find((n) => fold(n) === fold(m.seriesName)) ||
+    known.filter((n) => n.length > 3 && fold(res[0].title).startsWith(fold(n))).sort((a, b) => b.length - a.length)[0];
+  if (hit) m.seriesName = hit;
+  if (!m.seriesName) { m.seriesName = m.title; m.title = ''; }
+  return m;
+}
+
+// ---------- Couvertures ----------
+const coverQueue = []; let coverBusy = false;
+function coverSrc(a) {
+  if (a.coverURL === '-') return '';
+  if (a.coverURL) return a.coverURL;
+  if (a.ean) return `https://covers.openlibrary.org/b/isbn/${a.ean}-M.jpg?default=false`;
+  return '';
+}
+function coverHTML(a, big = false) {
+  const src = coverSrc(a);
+  const cls = `cover${big ? ' big' : ''}`;
+  if (!src) return `<div class="${cls} ph">${esc(a.tome != null ? 'T' + a.tome : '')}</div>`;
+  return `<img class="${cls}" loading="lazy" alt="" src="${esc(src)}" data-id="${esc(a.id)}">`;
+}
+// Couverture absente d'Open Library : on demande à Google Books, une à la fois.
+document.addEventListener('error', (e) => {
+  const img = e.target;
+  if (!(img instanceof HTMLImageElement) || !img.dataset.id) return;
+  const a = albumById(img.dataset.id);
+  const ph = document.createElement('div'); ph.className = img.className + ' ph'; ph.textContent = a?.tome != null ? 'T' + a.tome : '';
+  img.replaceWith(ph);
+  if (!a) return;
+  if (a.coverURL && a.coverURL !== '-') { a.coverURL = ''; DB.put('albums', a); return; }
+  if (!a.coverURL && a.ean && !coverQueue.includes(a)) { coverQueue.push(a); pumpCovers(); }
+}, true);
+async function pumpCovers() {
+  if (coverBusy) return; coverBusy = true;
+  while (coverQueue.length) {
+    const a = coverQueue.shift();
+    try {
+      const j = await fetchJSON(`https://www.googleapis.com/books/v1/volumes?q=isbn:${a.ean}`);
+      const t = j.items?.[0]?.volumeInfo?.imageLinks?.thumbnail;
+      a.coverURL = t ? t.replace('http://', 'https://').replace('&edge=curl', '') : '-';
+      await DB.put('albums', a);
+    } catch { /* quota ou hors ligne : on réessaiera plus tard */ break; }
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  coverBusy = false;
+}
+
+// ---------- Vues ----------
+const view = () => $('#view');
+function setChrome(title, { back = false, tab = '' } = {}) {
+  $('#title').textContent = title;
+  $('#back').hidden = !back;
+  document.querySelectorAll('#tabs a').forEach((a) => a.classList.toggle('active', a.dataset.tab === tab));
+}
+const stars = (n) => (n ? `<span class="stars">${'★'.repeat(n)}${'☆'.repeat(Math.max(0, 5 - n))}</span>` : '');
+
+function emptyCollection() {
+  return `<div class="empty"><p>Ta collection est vide.</p>
+    <p>Importe ton export Bubble (fichier CSV) pour commencer, ou scanne un album.</p>
+    <a class="btn" href="#/settings">Importer un CSV</a></div>`;
+}
+
+function renderAlbums() {
+  setChrome('Albums', { tab: 'albums' });
+  if (!S.albums.length) { view().innerHTML = emptyCollection(); return; }
+  const cats = [...new Set(seriesList().map((s) => s.info.category))].sort();
+  view().innerHTML = `
+    <input class="search" id="q" type="search" placeholder="Série, titre, auteur, éditeur, ISBN" value="${esc(S.filter.q)}">
+    <div class="chips">${['', ...cats].map((c) => `<button class="chip${S.filter.cat === c ? ' on' : ''}" data-cat="${esc(c)}">${esc(c || 'Tout')}</button>`).join('')}</div>
+    <div id="results"></div>`;
+  const draw = () => {
+    const q = fold(S.filter.q);
+    const list = seriesList().filter((s) => s.owned.length && (!S.filter.cat || s.info.category === S.filter.cat));
+    let html;
+    if (q) {
+      const hits = S.albums.filter((a) => a.isOwned && (!S.filter.cat || seriesOf(a.seriesName).category === S.filter.cat) &&
+        [a.seriesName, a.title, a.authors, a.publisher, a.ean].some((f) => fold(f).includes(q)))
+        .sort((a, b) => fold(a.seriesName).localeCompare(fold(b.seriesName)) || tomeSort(a, b));
+      html = hits.length ? `<p class="muted">${hits.length} album(s)</p><div class="list">${hits.slice(0, 300).map(albumRow).join('')}</div>`
+        : `<div class="empty">Aucun album ne correspond.</div>`;
+    } else {
+      const total = list.reduce((n, s) => n + s.owned.length, 0);
+      html = `<p class="muted">${list.length} séries · ${total} albums</p><div class="list">${list.map((s) => {
+        const miss = missingTomes(s.owned.map((a) => a.tome), s.info.totalVolumes).length;
+        return `<a class="row" href="#/series/${encodeURIComponent(s.name)}">${coverHTML(s.owned[0])}
+          <div class="main"><div class="t">${esc(s.name)}</div><div class="s">${esc([...new Set(s.albums.map((a) => a.publisher).filter(Boolean))].join(', '))}</div></div>
+          <div class="end">${s.owned.length}${s.info.totalVolumes ? ' / ' + s.info.totalVolumes : ''}${miss ? `<br><span class="badge warn">${miss} manquant${miss > 1 ? 's' : ''}</span>` : ''}</div></a>`;
+      }).join('')}</div>`;
+    }
+    $('#results').innerHTML = html;
+  };
+  draw();
+  $('#q').addEventListener('input', (e) => { S.filter.q = e.target.value; draw(); });
+  view().querySelectorAll('.chip').forEach((b) => b.addEventListener('click', () => {
+    S.filter.cat = b.dataset.cat; view().querySelectorAll('.chip').forEach((x) => x.classList.toggle('on', x === b)); draw();
+  }));
+}
+
+function albumRow(a) {
+  const sub = [a.tome != null && a.title ? `T${a.tome}` : '', a.seriesName !== displayTitle(a) ? a.seriesName : '', a.authors].filter(Boolean).join(' · ');
+  const flags = [a.isRead ? '<span class="badge ok">lu</span>' : '', a.isSigned ? '<span class="badge">dédicacé</span>' : '',
+    a.lentTo ? '<span class="badge warn">prêté</span>' : ''].join('');
+  return `<a class="row" href="#/album/${a.id}">${coverHTML(a)}<div class="main"><div class="t">${esc(a.tome != null && !a.title ? `Tome ${a.tome}` : displayTitle(a))}</div>
+    <div class="s">${esc(sub)}</div><div>${flags}</div></div></a>`;
+}
+
+function renderSeries(name) {
+  const s = seriesList().find((x) => x.name === name);
+  if (!s) { location.hash = '#/albums'; return; }
+  setChrome(name, { back: true, tab: 'albums' });
+  const miss = missingTomes(s.owned.map((a) => a.tome), s.info.totalVolumes);
+  const read = s.owned.filter((a) => a.isRead).length;
+  view().innerHTML = `
+    <div class="detail-head">${coverHTML(s.owned[0] || s.albums[0], true)}<div>
+      <h2>${esc(name)}</h2><div class="muted">${esc(s.info.category)}</div>
+      <div>${s.owned.length} album(s) · ${read} lu(s)</div>${stars(s.info.rating)}
+      ${miss.length ? `<div class="badge warn">Manquants : ${miss.join(', ')}</div>` : ''}</div></div>
+    <form class="edit list" id="sform">
+      <div class="grid2">
+        <label><span>Tomes parus</span><input name="totalVolumes" inputmode="numeric" value="${esc(s.info.totalVolumes ?? '')}" placeholder="?"></label>
+        <label><span>Catégorie</span><select name="category">${[...new Set([...CATEGORIES, s.info.category])].map((c) => `<option${c === s.info.category ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select></label>
+      </div>
+      <label class="check"><span>Série terminée</span><input type="checkbox" name="isFinished"${s.info.isFinished ? ' checked' : ''}></label>
+    </form>
+    <h3 class="section-title">Dans ma collection</h3>
+    <div class="list">${s.owned.map(albumRow).join('') || '<div class="row muted">Aucun</div>'}</div>
+    ${s.wished.length ? `<h3 class="section-title">Souhaits</h3><div class="list">${s.wished.map(albumRow).join('')}</div>` : ''}
+    <a class="btn block secondary" href="#/new/${encodeURIComponent(name)}">Ajouter un album à la main</a>`;
+  $('#sform').addEventListener('change', async (e) => {
+    const f = e.currentTarget;
+    s.info.totalVolumes = int(f.totalVolumes.value);
+    s.info.category = f.category.value;
+    s.info.isFinished = f.isFinished.checked;
+    await saveSeries(s.info);
+    toast('Série enregistrée');
+    renderSeries(name);
+  });
+}
+
+function renderAlbum(id) {
+  const a = albumById(id);
+  if (!a) { location.hash = '#/albums'; return; }
+  setChrome(a.seriesName, { back: true, tab: a.isOwned ? 'albums' : 'wishes' });
+  const rows = [
+    ['Série', `<a href="#/series/${encodeURIComponent(a.seriesName)}">${esc(a.seriesName)}</a>`],
+    ['Tome', esc(a.tome ?? '')], ['Auteurs', esc(a.authors)], ['Éditeur', esc(a.publisher)],
+    ['Collection', esc(a.collectionName)], ['Parution', esc(frDate(a.publicationDate))], ['ISBN / EAN', esc(a.ean)],
+    ['Prix éditeur', esc(euro(a.price))], ["Prix d'achat", esc(euro(a.purchasePrice))], ['Cote', esc(euro(a.estimatedValue))],
+    ['État', esc(a.condition)], ['Prêté à', esc(a.lentTo)], ['Ajouté le', esc(frDate(a.addedAt))],
+  ].filter(([, v]) => v !== '');
+  const flags = [a.isOwned ? '' : 'Souhait', a.isRead ? 'Lu' : 'Pas lu', a.isSigned && 'Dédicacé', a.isFirstEdition && 'Édition originale',
+    a.isLimitedEdition && 'Tirage de tête', a.isDigital && 'Numérique', a.isForSale && 'À vendre'].filter(Boolean);
+  view().innerHTML = `
+    <div class="detail-head">${coverHTML(a, true)}<div><h2>${esc(displayTitle(a))}</h2>
+      <div>${flags.map((f) => `<span class="badge">${esc(f)}</span>`).join(' ')}</div>${stars(a.rating)}</div></div>
+    <div class="actions">
+      <button class="btn secondary" id="toggle-read">${a.isRead ? 'Marquer non lu' : 'Marquer lu'}</button>
+      ${a.isOwned ? '' : '<button class="btn" id="bought">Acheté</button>'}
+      <a class="btn secondary" href="#/edit/${a.id}">Modifier</a>
+    </div>
+    <div class="list kv">${rows.map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join('')}</div>
+    ${a.review ? `<h3 class="section-title">Mon avis</h3><div class="list" style="padding:12px">${esc(a.review)}</div>` : ''}`;
+  $('#toggle-read').addEventListener('click', async () => { a.isRead = !a.isRead; await saveAlbum(a); renderAlbum(id); });
+  $('#bought')?.addEventListener('click', async () => { await markBought(a); renderAlbum(id); });
+}
+
+async function markBought(a) {
+  a.isOwned = true; a.addedAt = new Date().toISOString();
+  await saveAlbum(a);
+  toast('Ajouté à la collection 🎉');
+}
+
+function renderEditor(id, preset) {
+  const isNew = !id;
+  const a = isNew ? newAlbum(preset) : { ...albumById(id) };
+  if (!isNew && !a.id) { location.hash = '#/albums'; return; }
+  setChrome(isNew ? 'Nouvel album' : 'Modifier', { back: true });
+  const seriesNames = [...S.series.keys()].sort((x, y) => fold(x).localeCompare(fold(y)));
+  const txt = (name, label, extra = '') => `<label><span>${label}</span><input name="${name}" value="${esc(a[name] ?? '')}" ${extra}></label>`;
+  const chk = (name, label) => `<label class="check"><span>${label}</span><input type="checkbox" name="${name}"${a[name] ? ' checked' : ''}></label>`;
+  view().innerHTML = `
+    ${preset?._notice || ''}
+    <form class="edit" id="aform">
+      ${preset?.coverURL ? `<div style="text-align:center;margin-bottom:10px">${coverHTML(a, true)}</div>` : ''}
+      <div class="list">
+        ${txt('seriesName', 'Série', 'list="series-list" required')}
+        <datalist id="series-list">${seriesNames.map((n) => `<option value="${esc(n)}">`).join('')}</datalist>
+        <div class="grid2">${txt('tome', 'Tome', 'inputmode="numeric"')}${txt('ean', 'ISBN / EAN', 'inputmode="numeric"')}</div>
+        ${txt('title', "Titre de l'album")}
+        ${txt('authors', 'Auteurs')}
+        <div class="grid2">${txt('publisher', 'Éditeur')}${txt('collectionName', 'Collection')}</div>
+        <label><span>Date de parution</span><input type="date" name="publicationDate" value="${esc(a.publicationDate || '')}"></label>
+      </div>
+      <h3 class="section-title">Mon exemplaire</h3>
+      <div class="list">
+        ${chk('isOwned', 'Dans ma collection (sinon : souhait)')}
+        ${chk('isRead', 'Lu')}${chk('isSigned', 'Dédicacé')}${chk('isFirstEdition', 'Édition originale')}
+        ${chk('isLimitedEdition', 'Tirage de tête / limité')}${chk('isDigital', 'Version numérique')}${chk('isForSale', 'À vendre')}
+        <label><span>État</span><select name="condition">${CONDITIONS.map((c) => `<option value="${esc(c)}"${c === a.condition ? ' selected' : ''}>${esc(c || 'Non renseigné')}</option>`).join('')}</select></label>
+        ${txt('lentTo', 'Prêté à')}
+        <div class="grid2">${txt('price', 'Prix éditeur (€)', 'inputmode="decimal"')}${txt('purchasePrice', "Prix d'achat (€)", 'inputmode="decimal"')}</div>
+        <div class="grid2">${txt('estimatedValue', 'Cote (€)', 'inputmode="decimal"')}
+          <label><span>Ma note</span><select name="rating">${['', 1, 2, 3, 4, 5].map((n) => `<option value="${n}"${String(n) === String(a.rating ?? '') ? ' selected' : ''}>${n ? '★'.repeat(n) : '—'}</option>`).join('')}</select></label></div>
+        <label><span>Mon avis</span><textarea name="review" rows="3">${esc(a.review)}</textarea></label>
+      </div>
+      <button class="btn block" type="submit">Enregistrer</button>
+      ${isNew ? '' : '<button class="btn block danger" type="button" id="del">Supprimer cet album</button>'}
+    </form>`;
+  $('#aform').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.currentTarget;
+    const g = (n) => f[n].value.trim();
+    Object.assign(a, {
+      seriesName: g('seriesName'), tome: int(g('tome')), ean: g('ean').replace(/\D/g, ''), title: g('title'), authors: g('authors'),
+      publisher: g('publisher'), collectionName: g('collectionName'), publicationDate: g('publicationDate') || null,
+      condition: f.condition.value, lentTo: g('lentTo'), price: num(g('price')), purchasePrice: num(g('purchasePrice')),
+      estimatedValue: num(g('estimatedValue')), rating: int(f.rating.value), review: f.review.value.trim(),
+    });
+    ['isOwned', 'isRead', 'isSigned', 'isFirstEdition', 'isLimitedEdition', 'isDigital', 'isForSale'].forEach((k) => (a[k] = f[k].checked));
+    ['_notice', 'cover', 'sources'].forEach((k) => delete a[k]);
+    const known = [...S.series.keys()].find((n) => fold(n) === fold(a.seriesName)); if (known) a.seriesName = known;
+    await saveAlbum(a);
+    toast(isNew ? (a.isOwned ? 'Ajouté à la collection' : 'Ajouté aux souhaits') : 'Enregistré');
+    location.replace(`#/album/${a.id}`);
+  });
+  $('#as-wish')?.addEventListener('click', () => { $('#aform').isOwned.checked = false; $('#aform').requestSubmit(); });
+  $('#del')?.addEventListener('click', async () => {
+    if (!confirm(`Supprimer « ${displayTitle(a)} » ?`)) return;
+    await deleteAlbum(a); toast('Album supprimé'); location.replace('#/albums');
+  });
+}
+
+function renderMissing() {
+  setChrome('Manquants', { tab: 'missing' });
+  if (!S.albums.length) { view().innerHTML = emptyCollection(); return; }
+  const list = seriesList().map((s) => ({ s, miss: missingTomes(s.owned.map((a) => a.tome), s.info.totalVolumes) })).filter((x) => x.miss.length);
+  const total = list.reduce((n, x) => n + x.miss.length, 0);
+  view().innerHTML = `
+    <p class="muted">Trous dans la numérotation de tes séries. Indique le nombre de tomes parus dans une série pour voir aussi les derniers tomes qui te manquent.</p>
+    ${list.length ? `<p class="muted">${total} tome(s) manquant(s) dans ${list.length} série(s)</p>
+      <div class="list">${list.map(({ s, miss }) => `<a class="row" href="#/series/${encodeURIComponent(s.name)}">${coverHTML(s.owned[0])}
+        <div class="main"><div class="t">${esc(s.name)}</div><div class="s">Tome${miss.length > 1 ? 's' : ''} ${esc(compactRanges(miss))}</div></div>
+        <div class="end">${s.owned.length}${s.info.totalVolumes ? ' / ' + s.info.totalVolumes : ''}</div></a>`).join('')}</div>`
+      : '<div class="empty">Aucun trou dans tes séries 👌</div>'}`;
+}
+function compactRanges(nums) {
+  const out = []; let i = 0;
+  while (i < nums.length) { let j = i; while (j + 1 < nums.length && nums[j + 1] === nums[j] + 1) j++; out.push(j > i + 1 ? `${nums[i]} à ${nums[j]}` : j === i + 1 ? `${nums[i]}, ${nums[j]}` : `${nums[i]}`); i = j + 1; }
+  return out.join(', ');
+}
+
+function renderWishes() {
+  setChrome('Souhaits', { tab: 'wishes' });
+  const wishes = S.albums.filter((a) => !a.isOwned).sort((a, b) => fold(a.seriesName).localeCompare(fold(b.seriesName)) || tomeSort(a, b));
+  view().innerHTML = wishes.length ? `<div class="list">${wishes.map((a) => `
+      <div class="row">${coverHTML(a)}<a class="main" href="#/album/${a.id}" style="color:inherit;text-decoration:none">
+        <div class="t">${esc(displayTitle(a))}</div><div class="s">${esc([a.seriesName, a.tome != null ? 'T' + a.tome : '', a.publicationDate && new Date(a.publicationDate) > new Date() ? 'sort le ' + frDate(a.publicationDate) : ''].filter(Boolean).join(' · '))}</div></a>
+        <button class="btn small" data-buy="${a.id}">Acheté</button></div>`).join('')}</div>`
+    : `<div class="empty">Ta liste de souhaits est vide.<br>Scanne un album en librairie, ou ajoute une nouveauté depuis l'onglet Sorties.</div>`;
+  view().querySelectorAll('[data-buy]').forEach((b) => b.addEventListener('click', async () => { await markBought(albumById(b.dataset.buy)); renderWishes(); }));
+}
+
+async function searchReleases(seriesName) {
+  const q = encodeURIComponent(`intitle:"${seriesName}"`);
+  const j = await fetchJSON(`https://www.googleapis.com/books/v1/volumes?q=${q}&orderBy=newest&langRestrict=fr&maxResults=15&printType=books`);
+  const key = fold(seriesName);
+  return (j.items || []).map((it) => {
+    const v = it.volumeInfo || {};
+    const title = [v.title, v.subtitle].filter(Boolean).join(' - ');
+    const isbn = (v.industryIdentifiers || []).find((x) => x.type === 'ISBN_13')?.identifier;
+    if (!isbn || !fold(title).includes(key)) return null;
+    return { isbn, seriesName, title, date: normalizeDate(v.publishedDate), publisher: v.publisher || '', authors: (v.authors || []).join(', '),
+      cover: (v.imageLinks?.thumbnail || '').replace('http://', 'https://') };
+  }).filter(Boolean);
+}
+
+function renderReleases() {
+  setChrome('Sorties', { tab: 'releases' });
+  if (!S.albums.length) { view().innerHTML = emptyCollection(); return; }
+  const upcoming = S.albums.filter((a) => !a.isOwned && a.publicationDate && new Date(a.publicationDate) >= new Date(Date.now() - 864e5));
+  const r = S.releases;
+  const candidates = (r?.items || []).filter((c) => !albumByEAN(c.isbn));
+  view().innerHTML = `
+    ${upcoming.length ? `<h3 class="section-title">À paraître (souhaits)</h3><div class="list">${upcoming.sort((a, b) => a.publicationDate.localeCompare(b.publicationDate)).map(albumRow).join('')}</div>` : ''}
+    <h3 class="section-title">Nouveautés de tes séries en cours</h3>
+    <p class="muted">Cherche sur Google Books les albums récents (un an) de tes séries non terminées que tu n'as pas encore.</p>
+    <button class="btn block" id="go"${r?.running ? ' disabled' : ''}>${r?.running ? `Recherche… ${r.done}/${r.total}` : r ? 'Relancer la recherche' : 'Chercher les nouveautés'}</button>
+    ${r?.error ? `<div class="notice">${esc(r.error)}</div>` : ''}
+    ${r && !r.running && !candidates.length && !r.error ? '<div class="empty">Rien de nouveau trouvé.</div>' : ''}
+    ${candidates.length ? `<div class="list" style="margin-top:12px">${candidates.map((c, i) => `
+      <div class="row">${c.cover ? `<img class="cover" loading="lazy" alt="" src="${esc(c.cover)}">` : '<div class="cover ph"></div>'}
+        <div class="main"><div class="t">${esc(c.title)}</div><div class="s">${esc([c.seriesName, frDate(c.date), c.publisher].filter(Boolean).join(' · '))}</div></div>
+        <button class="btn small" data-wish="${i}">+ Souhait</button></div>`).join('')}</div>` : ''}`;
+  $('#go').addEventListener('click', runReleaseSearch);
+  view().querySelectorAll('[data-wish]').forEach((b) => b.addEventListener('click', async () => {
+    const c = candidates[+b.dataset.wish];
+    const m = splitSeries({ title: c.title, seriesName: '', tome: null });
+    await saveAlbum(newAlbum({ seriesName: c.seriesName, tome: m.tome, title: m.seriesName ? m.title : c.title, ean: c.isbn,
+      publisher: c.publisher, authors: c.authors, publicationDate: c.date, isOwned: false, coverURL: c.cover }));
+    toast('Ajouté aux souhaits'); renderReleases();
+  }));
+}
+
+async function runReleaseSearch() {
+  const series = seriesList().filter((s) => s.owned.length && !s.info.isFinished).map((s) => s.name);
+  const since = new Date(); since.setFullYear(since.getFullYear() - 1);
+  S.releases = { running: true, done: 0, total: series.length, items: [], error: '' };
+  renderReleases();
+  let fails = 0;
+  for (const name of series) {
+    try {
+      const found = await searchReleases(name);
+      S.releases.items.push(...found.filter((c) => c.date && new Date(c.date) >= since));
+    } catch { fails++; if (fails >= 5 && fails === S.releases.done + 1) { S.releases.error = 'Google Books ne répond pas pour le moment (quota atteint ?). Réessaie plus tard.'; break; } }
+    S.releases.done++;
+    if (location.hash === '#/releases') { const b = $('#go'); if (b) b.textContent = `Recherche… ${S.releases.done}/${S.releases.total}`; }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  const seen = new Set();
+  S.releases.items = S.releases.items.filter((c) => !seen.has(c.isbn) && seen.add(c.isbn)).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  S.releases.running = false;
+  if (location.hash === '#/releases') renderReleases();
+}
+
+function bars(entries, max = 10) {
+  entries = entries.sort((a, b) => b[1] - a[1]).slice(0, max);
+  const top = Math.max(1, ...entries.map((e) => e[1]));
+  return `<div class="bars">${entries.map(([k, n]) => `<div class="bar"><div class="lbl">${esc(k)}</div><div class="track"><div class="fill" style="width:${(n / top) * 100}%"></div></div><div class="n">${n}</div></div>`).join('')}</div>`;
+}
+function countBy(arr, f) { const m = new Map(); arr.forEach((x) => { const k = f(x); if (k) m.set(k, (m.get(k) || 0) + 1); }); return [...m.entries()]; }
+
+function renderStats() {
+  setChrome('Stats', { tab: 'stats' });
+  const owned = S.albums.filter((a) => a.isOwned);
+  if (!owned.length) { view().innerHTML = emptyCollection(); return; }
+  const series = new Set(owned.map((a) => a.seriesName));
+  const authors = new Set(owned.flatMap((a) => a.authors.split(',').map((x) => x.trim()).filter(Boolean)));
+  const read = owned.filter((a) => a.isRead).length;
+  const value = owned.reduce((n, a) => n + (a.estimatedValue ?? a.purchasePrice ?? a.price ?? 0), 0);
+  const decades = countBy(owned, (a) => (a.publicationDate ? `${year(a.publicationDate).slice(0, 3)}0s` : '')).sort((a, b) => a[0].localeCompare(b[0]));
+  const top = Math.max(1, ...decades.map((d) => d[1]));
+  view().innerHTML = `
+    <div class="stat-cards">
+      <div class="stat"><b>${owned.length}</b><span>albums</span></div>
+      <div class="stat"><b>${series.size}</b><span>séries</span></div>
+      <div class="stat"><b>${authors.size}</b><span>auteurs</span></div>
+      <div class="stat"><b>${Math.round((read / owned.length) * 100)} %</b><span>lus (${read})</span></div>
+      <div class="stat"><b>${euro(Math.round(value))}</b><span>valeur (cote, sinon prix)</span></div>
+      <div class="stat"><b>${S.albums.length - owned.length}</b><span>souhaits</span></div>
+    </div>
+    <h3 class="section-title">Par catégorie</h3>${bars(countBy(owned, (a) => seriesOf(a.seriesName).category))}
+    <h3 class="section-title">Éditeurs les plus présents</h3>${bars(countBy(owned, (a) => a.publisher))}
+    <h3 class="section-title">Par décennie de parution</h3>
+    <div class="bars">${decades.map(([k, n]) => `<div class="bar"><div class="lbl">${esc(k)}</div><div class="track"><div class="fill" style="width:${(n / top) * 100}%"></div></div><div class="n">${n}</div></div>`).join('')}</div>`;
+}
+
+async function renderSettings() {
+  setChrome('Réglages', { back: true });
+  const persisted = navigator.storage?.persisted ? await navigator.storage.persisted() : false;
+  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  view().innerHTML = `
+    ${standalone ? '' : `<div class="notice"><b>Installe l'app sur l'écran d'accueil</b> : bouton Partager de Safari › « Sur l'écran d'accueil ». Safari peut effacer les données d'un site ouvert dans un onglet et pas utilisé depuis quelques semaines, mais pas celles d'une app installée.</div>`}
+    <div class="notice ok">Ta collection est enregistrée uniquement sur cet appareil (${S.albums.length} albums)${persisted ? ', en stockage protégé' : ''}. Pense à exporter un CSV de temps en temps, comme sauvegarde.</div>
+    <h3 class="section-title">Importer</h3>
+    <div class="list" style="padding:12px">
+      <p style="margin-top:0">Choisis ton export Bubble (bubblebd.com › Paramètres de la collection › Exporter ma collection) ou un CSV exporté par cette app. Tu peux réimporter sans créer de doublons.</p>
+      <label class="btn block" for="file">Choisir un fichier CSV</label>
+      <input type="file" id="file" accept=".csv,text/csv,text/plain" hidden>
+      <p id="import-result" class="muted"></p>
+    </div>
+    <h3 class="section-title">Sauvegarder</h3>
+    <div class="list" style="padding:12px">
+      <button class="btn block secondary" id="export">Exporter la collection (CSV, format Bubble)</button>
+    </div>
+    <h3 class="section-title">Couvertures</h3>
+    <div class="list" style="padding:12px">
+      <p style="margin-top:0" class="muted">Les couvertures viennent d'Open Library ou de Google Books et sont gardées en cache pour l'affichage hors ligne.</p>
+      <button class="btn block secondary" id="retry-covers">Rechercher à nouveau les couvertures manquantes</button>
+    </div>
+    <h3 class="section-title">Zone dangereuse</h3>
+    <div class="list" style="padding:12px"><button class="btn block danger" id="wipe">Effacer toute la collection de cet appareil</button></div>
+    <p class="muted" style="text-align:center;margin-top:20px">Ma BDthèque · version web</p>`;
+  $('#file').addEventListener('change', async (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    $('#import-result').textContent = 'Import en cours…';
+    try {
+      const s = await importCSV(await file.text());
+      $('#import-result').textContent = `${s.created} album(s) ajouté(s)${s.updated ? `, ${s.updated} mis à jour` : ''}${s.wish ? `, dont ${s.wish} en souhaits` : ''}, ${s.series} nouvelle(s) série(s).`;
+      navigator.storage?.persist?.();
+    } catch (err) { $('#import-result').textContent = err.message; }
+    e.target.value = '';
+  });
+  $('#export').addEventListener('click', async () => {
+    const name = `ma-bdtheque-${new Date().toISOString().slice(0, 10)}.csv`;
+    const file = new File(['\uFEFF' + exportCSV()], name, { type: 'text/csv' });
+    if (navigator.canShare?.({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: name }); return; } catch (err) { if (err.name === 'AbortError') return; }
+    }
+    const url = URL.createObjectURL(file); const link = document.createElement('a');
+    link.href = url; link.download = name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 5000);
+  });
+  $('#retry-covers').addEventListener('click', async () => {
+    const list = S.albums.filter((a) => a.coverURL === '-'); list.forEach((a) => (a.coverURL = ''));
+    await DB.put('albums', list); toast(`${list.length} couverture(s) à rechercher en parcourant la collection`);
+  });
+  $('#wipe').addEventListener('click', async () => {
+    if (!confirm('Effacer toute la collection de cet appareil ? Exporte un CSV avant si tu veux la garder.')) return;
+    await DB.clear(); S.albums = []; S.series = new Map(); toast('Collection effacée'); location.hash = '#/albums';
+  });
+}
+
+// ---------- Scan ----------
+const Scanner = {
+  reader: null, busy: false,
+  async open() {
+    $('#scanner').hidden = false; $('#scan-msg').textContent = "Vise le code-barres au dos de l'album"; $('#manual-isbn').value = '';
+    this.busy = false;
+    if (!window.ZXing) { $('#scan-msg').textContent = 'Lecteur de code-barres indisponible : tape le numéro.'; return; }
+    try {
+      const hints = new Map();
+      hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.EAN_8, ZXing.BarcodeFormat.UPC_A]);
+      hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+      this.reader = new ZXing.BrowserMultiFormatReader(hints, 250);
+      await this.reader.decodeFromConstraints({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } },
+        $('#scan-video'), (res) => { if (res && !this.busy) this.found(res.getText()); });
+    } catch (err) {
+      $('#scan-msg').textContent = err?.name === 'NotAllowedError' ? "Accès à la caméra refusé. Autorise-le dans Réglages › Safari › Caméra, ou tape le numéro." : "Caméra indisponible : tape le numéro.";
+    }
+  },
+  close() { try { this.reader?.reset(); } catch {} this.reader = null; $('#scanner').hidden = true; },
+  found(code) {
+    code = ISBN.to13(code);
+    if (!ISBN.validEAN13(code)) { $('#scan-msg').textContent = 'Code non reconnu, réessaie.'; return; }
+    this.busy = true; navigator.vibrate?.(60);
+    this.close();
+    handleISBN(code);
+  },
+};
+
+async function handleISBN(isbn) {
+  const existing = albumByEAN(isbn) || albumByEAN(ISBN.to10(isbn) || '-');
+  if (existing) {
+    toast(existing.isOwned ? '✅ Déjà dans ta collection' : '⭐ Déjà dans tes souhaits', 3500);
+    location.hash = `#/album/${existing.id}`;
+    return;
+  }
+  setChrome('Recherche…', { back: true });
+  view().innerHTML = `<div class="empty">Recherche de la fiche de ${esc(isbn)}…</div>`;
+  const m = await lookup(isbn);
+  const series = m && seriesList().find((s) => s.name === m.seriesName);
+  let notice;
+  if (!m) notice = `<div class="notice">Aucune fiche trouvée pour ${esc(isbn)}. Tu peux la remplir à la main.</div>`;
+  else if (series) {
+    const have = series.owned.some((a) => a.tome != null && a.tome === m.tome);
+    notice = `<div class="notice${have ? '' : ' ok'}">Nouvel album d'une série que tu as déjà (${series.owned.length} album(s))${have ? ` — attention, tu as déjà un tome ${m.tome} (autre édition ?)` : ''}.</div>`;
+  } else notice = `<div class="notice ok">Pas encore dans ta collection. Fiche trouvée (${esc(m.sources.join(', '))}) : vérifie-la puis enregistre.</div>`;
+  S.pendingPreset = { ...(m || { ean: isbn }), coverURL: m?.cover || '', _notice: notice + `
+    <div class="actions"><button class="btn secondary" id="as-wish" type="button">Mettre en souhait</button></div>` };
+  if (location.hash === '#/new') route(); else location.hash = '#/new';
+}
+
+// ---------- Routeur ----------
+function route() {
+  if (!S.ready) return;
+  const [, page, arg] = (location.hash || '#/albums').split('/');
+  const a = arg && decodeURIComponent(arg);
+  window.scrollTo(0, 0);
+  switch (page) {
+    case 'series': return renderSeries(a);
+    case 'album': return renderAlbum(a);
+    case 'edit': return renderEditor(a);
+    case 'new': { const p = S.pendingPreset; S.pendingPreset = null; return renderEditor(null, p || (a ? { seriesName: a } : {})); }
+    case 'missing': return renderMissing();
+    case 'releases': return renderReleases();
+    case 'wishes': return renderWishes();
+    case 'stats': return renderStats();
+    case 'settings': return renderSettings();
+    default: return renderAlbums();
+  }
+}
+
+async function start() {
+  await DB.open();
+  S.albums = await DB.all('albums');
+  (await DB.all('series')).forEach((s) => S.series.set(s.name, s));
+  S.albums.forEach((a) => seriesOf(a.seriesName));
+  S.ready = true;
+  route();
+  if (S.albums.length) navigator.storage?.persist?.();
+}
+
+window.addEventListener('hashchange', route);
+$('#back').addEventListener('click', () => (history.length > 1 ? history.back() : (location.hash = '#/albums')));
+$('#settings-btn').addEventListener('click', () => (location.hash = '#/settings'));
+$('#scan-fab').addEventListener('click', () => Scanner.open());
+$('#scan-close').addEventListener('click', () => Scanner.close());
+$('#manual-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const v = ISBN.to13($('#manual-isbn').value);
+  if (!ISBN.validEAN13(v)) { $('#scan-msg').textContent = "Ce numéro n'est pas un ISBN valide."; return; }
+  Scanner.close(); handleISBN(v);
+});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+start().catch((err) => { view().innerHTML = `<div class="notice">Impossible d'ouvrir le stockage local : ${esc(err.message)}</div>`; });

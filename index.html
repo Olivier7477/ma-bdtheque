@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Ma BDthèque</title>
+<meta name="theme-color" content="#1c2b4a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="BDthèque">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="topbar">
+  <button id="back" class="icon-btn" aria-label="Retour" hidden>‹</button>
+  <h1 id="title">Albums</h1>
+  <button id="settings-btn" class="icon-btn" aria-label="Réglages">⚙︎</button>
+</header>
+
+<main id="view"></main>
+
+<button id="scan-fab" aria-label="Scanner un code-barres">
+  <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="currentColor" d="M3 5h2v14H3zm3 0h1v14H6zm2 0h2v14H8zm3 0h1v14h-1zm2 0h2v14h-2zm3 0h1v14h-1zm2 0h3v14h-3z"/></svg>
+</button>
+
+<nav id="tabs">
+  <a href="#/albums" data-tab="albums"><span>📚</span>Albums</a>
+  <a href="#/missing" data-tab="missing"><span>🧩</span>Manquants</a>
+  <a href="#/releases" data-tab="releases"><span>🆕</span>Sorties</a>
+  <a href="#/wishes" data-tab="wishes"><span>⭐</span>Souhaits</a>
+  <a href="#/stats" data-tab="stats"><span>📊</span>Stats</a>
+</nav>
+
+<div id="scanner" hidden>
+  <div class="scanner-inner">
+    <video id="scan-video" playsinline muted autoplay></video>
+    <div class="scan-frame"></div>
+    <p id="scan-msg">Vise le code-barres au dos de l'album</p>
+    <form id="manual-form" class="manual">
+      <input id="manual-isbn" inputmode="numeric" placeholder="ou tape l'ISBN / EAN" autocomplete="off">
+      <button type="submit">OK</button>
+    </form>
+    <button id="scan-close" class="btn secondary">Fermer</button>
+  </div>
+</div>
+
+<div id="toast" hidden></div>
+
+<script src="vendor/zxing.min.js" defer></script>
+<script src="app.js" defer></script>
+</body>
+</html>
