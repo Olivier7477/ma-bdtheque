@@ -1,5 +1,5 @@
 // Service worker : garde l'app disponible hors ligne et met en cache les couvertures.
-const VERSION = 'bd-v9';
+const VERSION = 'bd-v10';
 const SHELL = [
   './', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'vendor/zxing.min.js', 'icons/apple-touch-icon.png', 'icons/icon-192.png', 'icons/icon-512.png',

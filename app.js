@@ -1,6 +1,6 @@
 'use strict';
 // À augmenter à chaque mise en ligne (et VERSION dans sw.js).
-const APP_VERSION = '1.0.1';
+const APP_VERSION = '1.0.2';
 /* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
 
 // ---------- Utilitaires ----------
@@ -551,7 +551,7 @@ function renderSeries(name) {
       ${miss.length ? `<div class="badge warn">Manquants : ${miss.join(', ')}</div>` : ''}</div></div>
     <form class="edit list" id="sform">
       <div class="grid2">
-        <label><span>Tomes parus</span><input name="totalVolumes" inputmode="numeric" value="${esc(s.info.totalVolumes ?? '')}" placeholder="?"></label>
+        <label><span id="tv-label">${tvLabel(s.info)}</span><input name="totalVolumes" inputmode="numeric" value="${esc(knownTotal(s.info) ?? '')}" placeholder="?"></label>
         <label><span>Catégorie</span><select name="category">${[...new Set([...CATEGORIES, s.info.category])].map((c) => `<option${c === s.info.category ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select></label>
       </div>
       <label class="check"><span>Série terminée</span><input type="checkbox" name="isFinished"${s.info.isFinished ? ' checked' : ''}></label>
@@ -606,6 +606,10 @@ function addTomeCandidates(name) {
   return out.sort((a, b) => (a.tome ?? 9999) - (b.tome ?? 9999));
 }
 
+function tvLabel(info) {
+  if (info.lastKnownTome && (info.totalVolumes || 0) <= info.lastKnownTome && info.totalVolumes !== info.lastKnownTome) return 'Tomes parus (trouvé en ligne)';
+  return 'Tomes parus';
+}
 function renderAddTomes(name) {
   const box = $('#addtomes'); if (!box || decodeURIComponent(location.hash.split('/')[2] || '') !== name) return;
   const state = S.seriesHits.get(name);
@@ -617,10 +621,13 @@ function renderAddTomes(name) {
   }
   const st = S.seriesHits.get(name);
   const cands = addTomeCandidates(name);
+  const tv = $('#sform')?.totalVolumes;
+  if (tv && !st.loading && document.activeElement !== tv) { const info = seriesOf(name); tv.value = knownTotal(info) ?? ''; $('#tv-label').textContent = tvLabel(info); }
   box.innerHTML = `
     ${st.loading ? '<p class="muted">Recherche des tomes parus (BnF, Open Library, Google Books)…</p>' : ''}
     ${st.error ? '<p class="muted">Les catalogues en ligne ne répondent pas pour le moment : seuls les numéros de tomes sont proposés.</p>' : ''}
-    ${!st.loading && !st.error && st.items.length ? `<p class="muted">${st.items.length} tome(s) trouvé(s) en ligne, jusqu'au tome ${Math.max(...st.items.map((v) => v.tome))}.</p>` : ''}
+    ${!st.loading && !st.error ? `<p class="muted">${st.items.length ? `${st.items.length} tome(s) trouvé(s) en ligne, jusqu'au tome ${Math.max(...st.items.map((v) => v.tome))}.` : 'Aucun tome trouvé en ligne pour ce nom de série.'}
+      ${st.answered ? `Sources qui ont répondu : ${esc(st.answered.join(', ') || 'aucune')}.` : ''}</p>` : ''}
     ${cands.length ? `<div class="list">${cands.map((c) => `
       <label class="row" style="cursor:pointer">
         <input type="checkbox" data-key="${esc(c.key)}" style="transform:scale(1.4);margin:0 4px">
@@ -856,8 +863,9 @@ async function openLibraryVolumes(name) {
 async function googleVolumes(name) {
   const q = encodeURIComponent(`intitle:"${name}"`);
   const pages = await Promise.all([0, 40].map((start) =>
-    fetchJSON(`https://www.googleapis.com/books/v1/volumes?q=${q}&langRestrict=fr&maxResults=40&startIndex=${start}&printType=books`).catch(() => ({}))));
-  return pages.flatMap((j) => j.items || []).map((it) => {
+    fetchJSON(`https://www.googleapis.com/books/v1/volumes?q=${q}&langRestrict=fr&maxResults=40&startIndex=${start}&printType=books`).catch(() => null)));
+  if (pages.every((x) => x === null)) throw new Error('Google Books ne répond pas');
+  return pages.filter(Boolean).flatMap((j) => j.items || []).map((it) => {
     const x = it.volumeInfo || {};
     const v = volumeFrom([x.title, x.subtitle].filter(Boolean).join(' - '), name) || volumeFrom(x.title || '', name); if (!v) return null;
     return { ...v, isbn: (x.industryIdentifiers || []).find((i) => i.type === 'ISBN_13')?.identifier || '', date: normalizeDate(x.publishedDate),
@@ -868,6 +876,7 @@ async function googleVolumes(name) {
 async function findSeriesVolumes(name) {
   const res = await Promise.all([bnfVolumes, openLibraryVolumes, googleVolumes].map((f) => f(name).catch(() => null)));
   if (res.every((r) => r === null)) throw new Error('Aucune source ne répond');
+  findSeriesVolumes.answered = ['BnF', 'Open Library', 'Google Books'].filter((_, i) => res[i] !== null);
   const byTome = new Map();
   for (const v of res.flat().filter(Boolean)) {
     const cur = byTome.get(v.tome);
@@ -884,7 +893,7 @@ async function refreshSeriesVolumes(name) {
   info.lastKnownTome = top || info.lastKnownTome || null;
   info.checkedAt = new Date().toISOString();
   await saveSeries(info);
-  S.seriesHits.set(name, { items });
+  S.seriesHits.set(name, { items, answered: findSeriesVolumes.answered });
   return items;
 }
 
