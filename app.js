@@ -1,6 +1,6 @@
 'use strict';
 // À augmenter à chaque mise en ligne (et VERSION dans sw.js).
-const APP_VERSION = '1.0.2';
+const APP_VERSION = '1.0.3';
 /* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
 
 // ---------- Utilitaires ----------
@@ -157,7 +157,10 @@ function seriesList() {
 }
 
 // Dernier tome connu : saisi à la main, ou trouvé en ligne (BnF, Open Library, Google Books).
-const knownTotal = (info) => Math.max(info.totalVolumes || 0, info.lastKnownTome || 0) || null;
+const knownTotal = (info) => {
+  const owned = S.albums.filter((a) => a.isOwned && a.seriesName === info.name && a.tome != null).map((a) => a.tome);
+  return Math.max(info.totalVolumes || 0, info.lastKnownTome || 0, ...owned) || null;
+};
 function missingTomes(ownedTomes, total) {
   const set = new Set(ownedTomes.filter((t) => t != null));
   if (!set.size) return [];
@@ -834,22 +837,51 @@ function volumeFrom(title, name) {
   if (m.tome == null || m.tome < 1 || m.tome > 300) return null;
   return { tome: m.tome, title: m.title };
 }
+// BnF, notices UNIMARC : la zone 461 donne la série ($t) et le numéro du tome ($v), la zone 225 sert de secours.
 async function bnfVolumes(name) {
+  const key = fold(name).replace(/[^a-z0-9]+/g, ' ').trim();
   const q = encodeURIComponent(`bib.title all "${name}" and bib.doctype any "a"`);
-  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 10000);
-  try {
-    const r = await fetch(`https://catalogue.bnf.fr/api/SRU?version=1.2&operation=searchRetrieve&query=${q}&recordSchema=dublincore&maximumRecords=100`, { signal: ctl.signal });
-    const xml = new DOMParser().parseFromString(await r.text(), 'application/xml');
-    return [...xml.getElementsByTagNameNS('*', 'dc')].map((rec) => {
-      const get = (tag) => [...rec.getElementsByTagNameNS('*', tag)].map((n) => n.textContent.trim());
-      const title = (get('title')[0] || '').split(' / ')[0].trim();
-      const v = volumeFrom(title, name); if (!v) return null;
-      const isbnRaw = get('identifier').find((x) => /ISBN/i.test(x)) || '';
-      const isbn = ISBN.to13((isbnRaw.match(/[\d-]{10,17}X?/i) || [''])[0]);
-      return { ...v, isbn: /^\d{13}$/.test(isbn) ? isbn : '', date: normalizeDate(get('date')[0]),
-        publisher: (get('publisher')[0] || '').split(' : ').pop().trim(), authors: '', cover: '', source: 'BnF' };
-    }).filter(Boolean);
-  } finally { clearTimeout(t); }
+  const out = [];
+  const page = async (start) => {
+    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 25000);
+    try {
+      const r = await fetch(`https://catalogue.bnf.fr/api/SRU?version=1.2&operation=searchRetrieve&query=${q}&recordSchema=unimarcxchange&maximumRecords=200&startRecord=${start}`, { signal: ctl.signal });
+      return new DOMParser().parseFromString(await r.text(), 'application/xml');
+    } finally { clearTimeout(t); }
+  };
+  // première page, puis les suivantes en parallèle (1 000 notices au plus)
+  const first = await page(1);
+  const total = parseInt([...first.getElementsByTagNameNS('*', 'numberOfRecords')][0]?.textContent || '0', 10);
+  const starts = []; for (let st = 201; st <= Math.min(total, 1000); st += 200) starts.push(st);
+  const docs = [first, ...(await Promise.all(starts.map((st) => page(st).catch(() => null)))).filter(Boolean)];
+  for (const xml of docs) {
+    const MX = 'info:lc/xmlns/marcxchange-v2';
+    const recs = [...xml.getElementsByTagNameNS(MX, 'record')];
+    for (const rec of recs) {
+      const fields = (tag) => [...rec.getElementsByTagNameNS(MX, 'datafield')].filter((d) => d.getAttribute('tag') === tag);
+      const sub = (df, code) => [...df.getElementsByTagNameNS(MX, 'subfield')].filter((x) => x.getAttribute('code') === code).map((x) => x.textContent.trim()).join(' ');
+      let tome = null;
+      for (const [tag, tc, vc] of [['461', 't', 'v'], ['225', 'a', 'v']]) {
+        for (const df of fields(tag)) {
+          const st = fold(sub(df, tc)).replace(/[^a-z0-9]+/g, ' ').trim();
+          const v = sub(df, vc).replace(/[\[\]\s]/g, '');
+          if ((st === key || st === 'les aventures de ' + key) && /^\d{1,3}$/.test(v)) { tome = parseInt(v, 10); break; }
+        }
+        if (tome != null) break;
+      }
+      if (tome == null || tome < 1) continue;
+      const f200 = fields('200')[0];
+      const isbn = ISBN.to13((fields('010').map((d) => sub(d, 'a')).find(Boolean) || ''));
+      const dateRaw = [...fields('214'), ...fields('210')].map((d) => sub(d, 'd')).find(Boolean) || '';
+      const pub = [...fields('214'), ...fields('210')].map((d) => sub(d, 'c')).find(Boolean) || '';
+      const authors = [...fields('700'), ...fields('701'), ...fields('702')].slice(0, 3).map((d) => `${sub(d, 'b')} ${sub(d, 'a')}`.trim()).filter(Boolean).join(', ');
+      out.push({ tome, title: f200 ? sub(f200, 'a') : '', isbn: /^\d{13}$/.test(isbn) ? isbn : '', date: normalizeDate(dateRaw),
+        publisher: pub, authors, cover: '', source: 'BnF' });
+    }
+  }
+  // plusieurs éditions d'un même tome : on garde la plus récente
+  out.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  return out;
 }
 async function openLibraryVolumes(name) {
   const j = await fetchJSON(`https://openlibrary.org/search.json?title=${encodeURIComponent(name)}&fields=title,isbn,first_publish_year,publisher,author_name&limit=100`, 10000);
@@ -877,8 +909,12 @@ async function findSeriesVolumes(name) {
   const res = await Promise.all([bnfVolumes, openLibraryVolumes, googleVolumes].map((f) => f(name).catch(() => null)));
   if (res.every((r) => r === null)) throw new Error('Aucune source ne répond');
   findSeriesVolumes.answered = ['BnF', 'Open Library', 'Google Books'].filter((_, i) => res[i] !== null);
+  // éditions de l'éditeur de ta série en premier
+  const mainPub = fold(S.albums.find((a) => a.seriesName === name && a.publisher)?.publisher || '');
+  const all = res.flat().filter(Boolean);
+  if (mainPub) all.sort((a, b) => (fold(b.publisher).includes(mainPub) ? 1 : 0) - (fold(a.publisher).includes(mainPub) ? 1 : 0));
   const byTome = new Map();
-  for (const v of res.flat().filter(Boolean)) {
+  for (const v of all) {
     const cur = byTome.get(v.tome);
     if (!cur) { byTome.set(v.tome, { ...v, sources: [v.source] }); continue; }
     for (const k of ['isbn', 'title', 'date', 'publisher', 'authors', 'cover']) if (!cur[k] && v[k]) cur[k] = v[k];
