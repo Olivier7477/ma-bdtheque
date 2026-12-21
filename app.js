@@ -1,6 +1,6 @@
 'use strict';
 // À augmenter à chaque mise en ligne (et VERSION dans sw.js).
-const APP_VERSION = '1.0.5';
+const APP_VERSION = '1.0.6';
 /* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
 
 // ---------- Utilitaires ----------
@@ -564,7 +564,10 @@ function renderSeries(name) {
     ${s.wished.length ? `<h3 class="section-title">Souhaits</h3><div class="list">${s.wished.map(albumRow).join('')}</div>` : ''}
     <h3 class="section-title">Ajouter des tomes</h3>
     <div id="addtomes"></div>
-    <a class="btn block secondary" href="#/new/${encodeURIComponent(name)}">Ajouter un album à la main</a>`;
+    <a class="btn block secondary" href="#/new/${encodeURIComponent(name)}">Ajouter un album à la main</a>
+    <h3 class="section-title">Vérifier sur un site BD</h3>
+    <div class="actions">${[['BDfugue', 'bdfugue.com'], ['Canal BD', 'canalbd.net'], ['Bedetheque', 'bedetheque.com']].map(([label, site]) =>
+      `<a class="btn small secondary" target="_blank" rel="noopener" href="https://www.google.com/search?q=${encodeURIComponent(`site:${site} ${name}`)}">${label} ↗</a>`).join('')}</div>`;
   renderAddTomes(name);
   $('#sform').addEventListener('change', async (e) => {
     const f = e.currentTarget;
