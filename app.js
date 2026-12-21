@@ -1,6 +1,6 @@
 'use strict';
 // À augmenter à chaque mise en ligne (et VERSION dans sw.js).
-const APP_VERSION = '1.0.3';
+const APP_VERSION = '1.0.4';
 /* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
 
 // ---------- Utilitaires ----------
@@ -913,8 +913,17 @@ async function findSeriesVolumes(name) {
   const mainPub = fold(S.albums.find((a) => a.seriesName === name && a.publisher)?.publisher || '');
   const all = res.flat().filter(Boolean);
   if (mainPub) all.sort((a, b) => (fold(b.publisher).includes(mainPub) ? 1 : 0) - (fold(a.publisher).includes(mainPub) ? 1 : 0));
+  // On écarte les homonymes (autre série, atlas, roman…) : il faut le même éditeur ou un auteur en commun avec tes albums.
+  const mine = S.albums.filter((a) => a.seriesName === name);
+  const pubs = [...new Set(mine.map((a) => fold(a.publisher)).filter((x) => x.length >= 3))];
+  const names = [...new Set(mine.flatMap((a) => a.authors.split(',')).map((x) => fold(x).split(/\s+/).pop()).filter((x) => x && x.length >= 3))];
+  const related = (v) => {
+    const vp = fold(v.publisher), va = fold(v.authors);
+    return (vp && pubs.some((p) => vp.includes(p) || p.includes(vp))) || (va && names.some((n) => va.includes(n)));
+  };
+  const kept = pubs.length || names.length ? all.filter(related) : all;
   const byTome = new Map();
-  for (const v of all) {
+  for (const v of kept) {
     const cur = byTome.get(v.tome);
     if (!cur) { byTome.set(v.tome, { ...v, sources: [v.source] }); continue; }
     for (const k of ['isbn', 'title', 'date', 'publisher', 'authors', 'cover']) if (!cur[k] && v[k]) cur[k] = v[k];
@@ -926,7 +935,7 @@ async function refreshSeriesVolumes(name) {
   const items = await findSeriesVolumes(name);
   const info = seriesOf(name);
   const top = items.length ? Math.max(...items.map((v) => v.tome)) : 0;
-  info.lastKnownTome = top || info.lastKnownTome || null;
+  info.lastKnownTome = top || null;
   info.checkedAt = new Date().toISOString();
   await saveSeries(info);
   S.seriesHits.set(name, { items, answered: findSeriesVolumes.answered });
@@ -1156,6 +1165,12 @@ async function start() {
     const reset = S.albums.filter((x) => x.coverURL === '-'); reset.forEach((x) => (x.coverURL = ''));
     if (reset.length) await DB.put('albums', reset);
     localStorage.setItem('coversV2', '1');
+  }
+  if (!localStorage.getItem('volumesV2')) { // ancien filtre trop large : on oublie les derniers tomes trouvés, à rechercher de nouveau
+    const all = [...S.series.values()].filter((x) => x.lastKnownTome || x.checkedAt);
+    all.forEach((x) => { delete x.lastKnownTome; delete x.checkedAt; });
+    if (all.length) await DB.put('series', all);
+    localStorage.setItem('volumesV2', '1');
   }
   S.ready = true;
   route();
