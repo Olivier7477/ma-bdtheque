@@ -1,6 +1,6 @@
 'use strict';
 // À augmenter à chaque mise en ligne (et VERSION dans sw.js).
-const APP_VERSION = '1.0.4';
+const APP_VERSION = '1.0.5';
 /* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
 
 // ---------- Utilitaires ----------
@@ -615,7 +615,12 @@ function tvLabel(info) {
 }
 function renderAddTomes(name) {
   const box = $('#addtomes'); if (!box || decodeURIComponent(location.hash.split('/')[2] || '') !== name) return;
-  const state = S.seriesHits.get(name);
+  let state = S.seriesHits.get(name);
+  const info0 = seriesOf(name);
+  if (!state && info0.volumes && info0.checkedAt && Date.now() - new Date(info0.checkedAt) < 7 * 864e5) {
+    state = { items: info0.volumes, answered: info0.answered, cachedAt: info0.checkedAt };
+    S.seriesHits.set(name, state);
+  }
   if (!state) {
     S.seriesHits.set(name, { loading: true, items: [] });
     refreshSeriesVolumes(name)
@@ -630,7 +635,10 @@ function renderAddTomes(name) {
     ${st.loading ? '<p class="muted">Recherche des tomes parus (BnF, Open Library, Google Books)…</p>' : ''}
     ${st.error ? '<p class="muted">Les catalogues en ligne ne répondent pas pour le moment : seuls les numéros de tomes sont proposés.</p>' : ''}
     ${!st.loading && !st.error ? `<p class="muted">${st.items.length ? `${st.items.length} tome(s) trouvé(s) en ligne, jusqu'au tome ${Math.max(...st.items.map((v) => v.tome))}.` : 'Aucun tome trouvé en ligne pour ce nom de série.'}
-      ${st.answered ? `Sources qui ont répondu : ${esc(st.answered.join(', ') || 'aucune')}.` : ''}</p>` : ''}
+      ${st.answered ? `Sources qui ont répondu : ${esc(st.answered.join(', ') || 'aucune')}.` : ''}
+      ${st.cachedAt ? `Vérifié le ${esc(frDate(st.cachedAt))}.` : ''}</p>
+      ${st.bnfMissing ? '<p class="muted">La BnF n\'a pas répondu à temps (elle est parfois lente) : la liste peut être incomplète.</p>' : ''}
+      <button class="btn small secondary" id="recheck">Relancer la recherche</button>` : ''}
     ${cands.length ? `<div class="list">${cands.map((c) => `
       <label class="row" style="cursor:pointer">
         <input type="checkbox" data-key="${esc(c.key)}" style="transform:scale(1.4);margin:0 4px">
@@ -641,6 +649,7 @@ function renderAddTomes(name) {
         <button class="btn" id="add-owned" disabled>Ajouter à ma collection</button>
         <button class="btn secondary" id="add-wish" disabled>En souhaits</button>
       </div>` : (st.loading ? '' : '<p class="muted">Rien à ajouter pour cette série.</p>')}`;
+  $('#recheck')?.addEventListener('click', () => { S.seriesHits.delete(name); delete seriesOf(name).checkedAt; renderAddTomes(name); });
   const boxes = [...box.querySelectorAll('input[type=checkbox]')];
   const sync = () => {
     const n = boxes.filter((b) => b.checked).length;
@@ -783,7 +792,7 @@ function renderMissing() {
   const checked = seriesList().filter((x) => x.info.checkedAt).length;
   view().innerHTML = `
     <p class="muted">Trous dans la numérotation de tes séries, et derniers tomes parus que tu n'as pas encore. Les tomes parus sont cherchés sur la BnF, Open Library et Google Books (${checked} série(s) déjà vérifiée(s)).</p>
-    <button class="btn block" id="scan-missing"${scan?.running ? ' disabled' : ''}>${scan?.running ? `Recherche… ${scan.done}/${scan.total}` : 'Chercher les derniers tomes parus'}</button>
+    <button class="btn block" id="scan-missing"${scan?.running ? ' disabled' : ''}>${scan?.running ? `Recherche… ${scan.done}/${scan.total}` : (names0 => names0 ? `Chercher les derniers tomes parus (${names0} série(s) à vérifier)` : 'Toutes tes séries ont été vérifiées cette semaine')(seriesList().filter((x) => x.owned.length && !x.info.isFinished && !(x.info.checkedAt && Date.now() - new Date(x.info.checkedAt) < 7 * 864e5)).length)}</button>
     ${scan?.error ? `<div class="notice">${esc(scan.error)}</div>` : ''}
     ${list.length ? `<p class="muted">${total} tome(s) manquant(s) dans ${list.length} série(s)</p>
       <div class="list">${list.map(({ s, miss }) => `<a class="row" href="#/series/${encodeURIComponent(s.name)}">${coverHTML(s.owned[0])}
@@ -793,19 +802,24 @@ function renderMissing() {
   $('#scan-missing').addEventListener('click', runMissingScan);
 }
 async function runMissingScan() {
-  // séries non terminées, en commençant par celles jamais vérifiées ou vérifiées il y a longtemps
-  const names = seriesList().filter((x) => x.owned.length && !x.info.isFinished)
+  // séries non terminées pas vérifiées (avec la BnF) depuis 7 jours, trois à la fois
+  const week = Date.now() - 7 * 864e5;
+  const names = seriesList().filter((x) => x.owned.length && !x.info.isFinished && !(x.info.checkedAt && new Date(x.info.checkedAt) > week))
     .sort((a, b) => (a.info.checkedAt || '').localeCompare(b.info.checkedAt || '')).map((x) => x.name);
-  S.missingScan = { running: true, done: 0, total: names.length };
+  S.missingScan = { running: true, done: 0, total: names.length, bnfMissing: 0 };
   renderMissing();
-  let fails = 0;
-  for (const name of names) {
-    try { await refreshSeriesVolumes(name); fails = 0; } catch { fails++; }
-    S.missingScan.done++;
-    if (fails >= 5) { S.missingScan.error = 'Les catalogues en ligne ne répondent plus (hors ligne ou quota atteint). Réessaie plus tard : la recherche reprendra là où elle s\'est arrêtée.'; break; }
-    if (location.hash === '#/missing') { const b = $('#scan-missing'); if (b) b.textContent = `Recherche… ${S.missingScan.done}/${S.missingScan.total}`; }
-    await new Promise((r) => setTimeout(r, 300));
-  }
+  let fails = 0; const queue = [...names];
+  const worker = async () => {
+    while (queue.length && fails < 6) {
+      const name = queue.shift();
+      try { await refreshSeriesVolumes(name); fails = 0; if (S.seriesHits.get(name)?.bnfMissing) S.missingScan.bnfMissing++; } catch { fails++; }
+      S.missingScan.done++;
+      if (location.hash === '#/missing') { const b = $('#scan-missing'); if (b) b.textContent = `Recherche… ${S.missingScan.done}/${S.missingScan.total}`; }
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  if (fails >= 6) S.missingScan.error = 'Les catalogues en ligne ne répondent plus (hors ligne ou quota atteint). Réessaie plus tard : la recherche reprendra là où elle s\'est arrêtée.';
+  else if (S.missingScan.bnfMissing) S.missingScan.error = `La BnF n'a pas répondu pour ${S.missingScan.bnfMissing} série(s). Relance la recherche plus tard pour les compléter.`;
   S.missingScan.running = false;
   if (location.hash === '#/missing') renderMissing();
 }
@@ -842,13 +856,18 @@ async function bnfVolumes(name) {
   const key = fold(name).replace(/[^a-z0-9]+/g, ' ').trim();
   const q = encodeURIComponent(`bib.title all "${name}" and bib.doctype any "a"`);
   const out = [];
-  const page = async (start) => {
-    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 25000);
+  // la BnF met souvent 10 à 20 secondes à répondre : délai large et un second essai
+  const once = async (start) => {
+    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 60000);
     try {
       const r = await fetch(`https://catalogue.bnf.fr/api/SRU?version=1.2&operation=searchRetrieve&query=${q}&recordSchema=unimarcxchange&maximumRecords=200&startRecord=${start}`, { signal: ctl.signal });
-      return new DOMParser().parseFromString(await r.text(), 'application/xml');
+      if (!r.ok) throw new Error('BnF ' + r.status);
+      const xml = new DOMParser().parseFromString(await r.text(), 'application/xml');
+      if (!xml.getElementsByTagNameNS('*', 'numberOfRecords').length) throw new Error('BnF : réponse illisible');
+      return xml;
     } finally { clearTimeout(t); }
   };
+  const page = (start) => once(start).catch(() => new Promise((r) => setTimeout(r, 1500)).then(() => once(start)));
   // première page, puis les suivantes en parallèle (1 000 notices au plus)
   const first = await page(1);
   const total = parseInt([...first.getElementsByTagNameNS('*', 'numberOfRecords')][0]?.textContent || '0', 10);
@@ -908,7 +927,7 @@ async function googleVolumes(name) {
 async function findSeriesVolumes(name) {
   const res = await Promise.all([bnfVolumes, openLibraryVolumes, googleVolumes].map((f) => f(name).catch(() => null)));
   if (res.every((r) => r === null)) throw new Error('Aucune source ne répond');
-  findSeriesVolumes.answered = ['BnF', 'Open Library', 'Google Books'].filter((_, i) => res[i] !== null);
+  const answered = ['BnF', 'Open Library', 'Google Books'].filter((_, i) => res[i] !== null);
   // éditions de l'éditeur de ta série en premier
   const mainPub = fold(S.albums.find((a) => a.seriesName === name && a.publisher)?.publisher || '');
   const all = res.flat().filter(Boolean);
@@ -929,17 +948,32 @@ async function findSeriesVolumes(name) {
     for (const k of ['isbn', 'title', 'date', 'publisher', 'authors', 'cover']) if (!cur[k] && v[k]) cur[k] = v[k];
     if (!cur.sources.includes(v.source)) cur.sources.push(v.source);
   }
-  return [...byTome.values()].sort((a, b) => a.tome - b.tome);
+  return { items: [...byTome.values()].sort((a, b) => a.tome - b.tome), answered };
 }
 async function refreshSeriesVolumes(name) {
-  const items = await findSeriesVolumes(name);
+  const { items, answered } = await findSeriesVolumes(name);
   const info = seriesOf(name);
   const top = items.length ? Math.max(...items.map((v) => v.tome)) : 0;
-  info.lastKnownTome = top || null;
-  info.checkedAt = new Date().toISOString();
+  const bnfOK = answered.includes('BnF');
+  if (bnfOK) {
+    // la BnF a répondu : résultat fiable, on le garde pour 7 jours
+    info.lastKnownTome = top || null;
+    info.checkedAt = new Date().toISOString();
+    info.volumes = items; info.answered = answered;
+  } else {
+    // sans la BnF, le résultat est incomplet : on ne fait jamais baisser le dernier tome connu
+    info.lastKnownTome = Math.max(info.lastKnownTome || 0, top) || null;
+    if (!info.volumes) { info.volumes = items; info.answered = answered; }
+  }
   await saveSeries(info);
-  S.seriesHits.set(name, { items, answered: findSeriesVolumes.answered });
-  return items;
+  const kept = bnfOK ? items : mergeVolumes(info.volumes || [], items);
+  S.seriesHits.set(name, { items: kept, answered, bnfMissing: !bnfOK });
+  return kept;
+}
+function mergeVolumes(a, b) {
+  const m = new Map(a.map((v) => [v.tome, v]));
+  b.forEach((v) => { if (!m.has(v.tome)) m.set(v.tome, v); });
+  return [...m.values()].sort((x, y) => x.tome - y.tome);
 }
 
 async function searchReleases(seriesName) {
@@ -1171,6 +1205,12 @@ async function start() {
     all.forEach((x) => { delete x.lastKnownTome; delete x.checkedAt; });
     if (all.length) await DB.put('series', all);
     localStorage.setItem('volumesV2', '1');
+  }
+  if (!localStorage.getItem('volumesV3')) { // vérifications faites sans la BnF : à refaire
+    const redo = [...S.series.values()].filter((x) => x.checkedAt && !x.volumes);
+    redo.forEach((x) => delete x.checkedAt);
+    if (redo.length) await DB.put('series', redo);
+    localStorage.setItem('volumesV3', '1');
   }
   S.ready = true;
   route();
