@@ -123,3 +123,5 @@ form.edit label.check input { width: auto; transform: scale(1.3); }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
 .actions .btn { flex: 1; }
 .stars { color: #e0a100; letter-spacing: 1px; }
+
+#scan-photo-btn { position: relative; max-width: 420px; margin: 0 0 10px; }

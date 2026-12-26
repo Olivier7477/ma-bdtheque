@@ -1,6 +1,6 @@
 'use strict';
 // À augmenter à chaque mise en ligne (et VERSION dans sw.js).
-const APP_VERSION = '1.0.6';
+const APP_VERSION = '1.0.7';
 /* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
 
 // ---------- Utilitaires ----------
@@ -1125,23 +1125,82 @@ async function renderSettings() {
 
 // ---------- Scan ----------
 const Scanner = {
-  reader: null, busy: false,
-  async open() {
-    $('#scanner').hidden = false; $('#scan-msg').textContent = "Vise le code-barres au dos de l'album"; $('#manual-isbn').value = '';
-    this.busy = false;
-    if (!window.ZXing) { $('#scan-msg').textContent = 'Lecteur de code-barres indisponible : tape le numéro.'; return; }
-    try {
-      const hints = new Map();
-      hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.EAN_8, ZXing.BarcodeFormat.UPC_A]);
-      hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
-      this.reader = new ZXing.BrowserMultiFormatReader(hints, 250);
-      await this.reader.decodeFromConstraints({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } },
-        $('#scan-video'), (res) => { if (res && !this.busy) this.found(res.getText()); });
-    } catch (err) {
-      $('#scan-msg').textContent = err?.name === 'NotAllowedError' ? "Accès à la caméra refusé. Autorise-le dans Réglages › Safari › Caméra, ou tape le numéro." : "Caméra indisponible : tape le numéro.";
+  // Lecture avec zxing-cpp (WebAssembly) : beaucoup plus fiable que l'ancienne version JavaScript sur les EAN-13.
+  stream: null, timer: null, busy: false, ready: null,
+  formats: ['EAN13', 'EAN8', 'UPCA'],
+  prepare() {
+    if (!this.ready) {
+      if (!window.ZXingWASM) return (this.ready = Promise.reject(new Error('lecteur absent')));
+      ZXingWASM.prepareZXingModule({ overrides: { locateFile: (path, prefix) => (path.endsWith('.wasm') ? new URL('vendor/' + path, location.href).href : prefix + path) }, fireImmediately: true });
+      this.ready = Promise.resolve();
     }
+    return this.ready;
   },
-  close() { try { this.reader?.reset(); } catch {} this.reader = null; $('#scanner').hidden = true; },
+  async read(source, tryHarder = true) {
+    await this.prepare();
+    const res = await ZXingWASM.readBarcodes(source, { formats: this.formats, tryHarder, tryRotate: true, maxNumberOfSymbols: 1 });
+    return res.find((r) => r.isValid)?.text || null;
+  },
+  async open() {
+    $('#scanner').hidden = false; $('#scan-msg').textContent = "Vise le code-barres au dos de l'album, à 10-15 cm"; $('#manual-isbn').value = '';
+    this.busy = false;
+    try {
+      this.stream = await navigator.mediaDevices.getUserMedia({ audio: false,
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+    } catch (err) {
+      $('#scan-msg').textContent = err?.name === 'NotAllowedError'
+        ? 'Accès à la caméra refusé. Autorise-le dans Réglages › Safari › Caméra, ou prends le code en photo.'
+        : 'Caméra indisponible : prends le code en photo ou tape le numéro.';
+      return;
+    }
+    const track = this.stream.getVideoTracks()[0];
+    try { // mise au point continue et léger zoom quand l'appareil le permet (aide les iPhone qui font mal le point de près)
+      const caps = track.getCapabilities?.() || {};
+      const adv = {};
+      if (caps.focusMode?.includes('continuous')) adv.focusMode = 'continuous';
+      if (caps.zoom && caps.zoom.max >= 1.5) adv.zoom = Math.min(2, caps.zoom.max);
+      if (Object.keys(adv).length) await track.applyConstraints({ advanced: [adv] });
+    } catch { /* pas grave */ }
+    const video = $('#scan-video');
+    video.srcObject = this.stream;
+    try { await video.play(); } catch { /* lecture auto bloquée : l'image arrive quand même */ }
+    try { await this.prepare(); } catch { $('#scan-msg').textContent = 'Lecteur de code-barres indisponible : tape le numéro.'; return; }
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    let n = 0;
+    const tick = async () => {
+      if (!this.stream || this.busy) return;
+      const w = video.videoWidth, h = video.videoHeight;
+      if (w && h) {
+        // une image sur deux : la bande centrale (là où est le cadre), sinon l'image entière
+        const band = n++ % 2 === 0;
+        const sy = band ? Math.round(h * 0.25) : 0, sh = band ? Math.round(h * 0.5) : h;
+        const scale = Math.min(1, 1280 / w);
+        canvas.width = Math.round(w * scale); canvas.height = Math.round(sh * scale);
+        ctx.drawImage(video, 0, sy, w, sh, 0, 0, canvas.width, canvas.height);
+        try {
+          const text = await this.read(ctx.getImageData(0, 0, canvas.width, canvas.height), false);
+          if (text && !this.busy) { this.found(text); return; }
+        } catch { /* image suivante */ }
+      }
+      this.timer = setTimeout(tick, 120);
+    };
+    tick();
+  },
+  async fromPhoto(file) {
+    $('#scan-msg').textContent = 'Lecture de la photo…';
+    try {
+      const text = await this.read(file, true);
+      if (text) { this.found(text); return; }
+      $('#scan-msg').textContent = "Pas de code-barres lisible sur la photo. Réessaie de plus près, bien à plat, ou tape le numéro.";
+    } catch { $('#scan-msg').textContent = 'Impossible de lire la photo. Tape le numéro.'; }
+  },
+  close() {
+    clearTimeout(this.timer); this.timer = null;
+    this.stream?.getTracks().forEach((t) => t.stop()); this.stream = null;
+    $('#scan-video').srcObject = null;
+    $('#scanner').hidden = true;
+  },
   found(code) {
     code = ISBN.to13(code);
     if (!ISBN.validEAN13(code)) { $('#scan-msg').textContent = 'Code non reconnu, réessaie.'; return; }
@@ -1225,6 +1284,7 @@ $('#back').addEventListener('click', () => (history.length > 1 ? history.back() 
 $('#settings-btn').addEventListener('click', () => (location.hash = '#/settings'));
 $('#scan-fab').addEventListener('click', () => Scanner.open());
 $('#scan-close').addEventListener('click', () => Scanner.close());
+$('#scan-photo').addEventListener('change', (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) Scanner.fromPhoto(f); });
 $('#manual-form').addEventListener('submit', (e) => {
   e.preventDefault();
   const v = ISBN.to13($('#manual-isbn').value);

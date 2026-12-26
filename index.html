@@ -39,6 +39,8 @@
     <video id="scan-video" playsinline muted autoplay></video>
     <div class="scan-frame"></div>
     <p id="scan-msg">Vise le code-barres au dos de l'album</p>
+    <label class="btn block" for="scan-photo" id="scan-photo-btn">📷 Prendre le code en photo</label>
+    <input type="file" id="scan-photo" accept="image/*" capture="environment" hidden>
     <form id="manual-form" class="manual">
       <input id="manual-isbn" inputmode="numeric" placeholder="ou tape l'ISBN / EAN" autocomplete="off">
       <button type="submit">OK</button>
@@ -49,7 +51,7 @@
 
 <div id="toast" hidden></div>
 
-<script src="vendor/zxing.min.js" defer></script>
+<script src="vendor/zxing-wasm-reader.js" defer></script>
 <script src="app.js" defer></script>
 </body>
 </html>
