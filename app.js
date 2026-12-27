@@ -1,6 +1,6 @@
 'use strict';
 // À augmenter à chaque mise en ligne (et VERSION dans sw.js).
-const APP_VERSION = '1.0.7';
+const APP_VERSION = '1.0.8';
 /* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
 
 // ---------- Utilitaires ----------
@@ -307,25 +307,52 @@ async function fetchJSON(url, ms = 8000) {
   finally { clearTimeout(t); }
 }
 
-async function fromBnF(isbn) {
-  const q = encodeURIComponent(`bib.isbn adj "${isbn}"`);
-  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 8000);
+// ---------- BnF : notices UNIMARC ----------
+const MX = 'info:lc/xmlns/marcxchange-v2';
+const bnfClean = (x) => String(x || '').replace(/[\u0080-\u009f]/g, '').replace(/\s+/g, ' ').trim();
+function parseUnimarc(rec) {
+  const fields = (tag) => [...rec.getElementsByTagNameNS(MX, 'datafield')].filter((d) => d.getAttribute('tag') === tag);
+  const subs = (df, code) => [...df.getElementsByTagNameNS(MX, 'subfield')].filter((x) => x.getAttribute('code') === code).map((x) => bnfClean(x.textContent));
+  const sub = (df, code) => subs(df, code)[0] || '';
+  const ctl003 = [...rec.getElementsByTagNameNS(MX, 'controlfield')].find((c) => c.getAttribute('tag') === '003')?.textContent || '';
+  const ark = (ctl003.match(/ark:\/12148\/[a-z0-9]+/) || [''])[0];
+  const series = [];
+  for (const [tag, tc] of [['461', 't'], ['225', 'a']]) for (const df of fields(tag)) {
+    const name = sub(df, tc).replace(/[.\s]+$/, ''); const v = sub(df, 'v').replace(/[[\]\s]/g, '');
+    if (name) series.push({ name, v: /^\d{1,3}$/.test(v) ? parseInt(v, 10) : null });
+  }
+  const f200 = fields('200')[0];
+  const part = f200 ? sub(f200, 'h') : '';
+  const pubF = [...fields('214'), ...fields('210')];
+  return {
+    ark, series,
+    title: [f200 ? sub(f200, 'a') : '', part].filter(Boolean).join(', '),
+    isbn: ISBN.to13(fields('010').map((d) => sub(d, 'a')).find(Boolean) || ''),
+    date: normalizeDate(pubF.map((d) => sub(d, 'd')).find(Boolean) || ''),
+    publisher: pubF.map((d) => sub(d, 'c')).find(Boolean) || '',
+    authors: [...fields('700'), ...fields('701'), ...fields('702')].slice(0, 3).map((d) => `${sub(d, 'b')} ${sub(d, 'a')}`.trim()).filter(Boolean).join(', '),
+    cover: ark ? `https://catalogue.bnf.fr/couverture?&appName=NE&idArk=${ark}&couverture=1` : '',
+  };
+}
+async function bnfQuery(query, max = 5, start = 1, ms = 60000) {
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms);
   try {
-    const r = await fetch(`https://catalogue.bnf.fr/api/SRU?version=1.2&operation=searchRetrieve&query=${q}&recordSchema=dublincore&maximumRecords=1`, { signal: ctl.signal });
+    const r = await fetch(`https://catalogue.bnf.fr/api/SRU?version=1.2&operation=searchRetrieve&query=${encodeURIComponent(query)}&recordSchema=unimarcxchange&maximumRecords=${max}&startRecord=${start}`, { signal: ctl.signal });
+    if (!r.ok) throw new Error('BnF ' + r.status);
     const xml = new DOMParser().parseFromString(await r.text(), 'application/xml');
-    const get = (tag) => [...xml.getElementsByTagNameNS('*', tag)].map((n) => n.textContent.trim()).filter(Boolean);
-    const titles = get('title'); if (!titles.length) return null;
-    const creator = (raw) => {
-      let s = raw.split(' (')[0].split('. ')[0];
-      const p = s.split(', '); return (p.length === 2 ? `${p[1]} ${p[0]}` : s).trim();
-    };
-    const pub = get('publisher')[0] || '';
-    return splitSeries({
-      source: 'BnF', title: titles[0].split(' / ')[0].trim(), seriesName: '', tome: null,
-      authors: get('creator').map(creator).filter(Boolean).join(', '),
-      publisher: pub.split(' : ').pop().trim(), publicationDate: normalizeDate(get('date')[0]), cover: '',
-    });
+    if (!xml.getElementsByTagNameNS('*', 'numberOfRecords').length) throw new Error('BnF : réponse illisible');
+    return { xml, total: parseInt(xml.getElementsByTagNameNS('*', 'numberOfRecords')[0].textContent || '0', 10),
+      records: [...xml.getElementsByTagNameNS(MX, 'record')].map(parseUnimarc) };
   } finally { clearTimeout(t); }
+}
+const bnfByISBN = async (isbn) => (await bnfQuery(`bib.isbn adj "${isbn}"`, 3, 1, 30000)).records[0] || null;
+
+async function fromBnF(isbn) {
+  const r = await bnfByISBN(isbn);
+  if (!r || !r.title) return null;
+  const ser = r.series.find((x) => x.v != null) || r.series[0];
+  return { source: 'BnF', title: r.title, seriesName: ser?.name || '', tome: ser?.v ?? null, authors: r.authors,
+    publisher: r.publisher, publicationDate: r.date, cover: r.cover };
 }
 
 async function fromOpenLibrary(isbn) {
@@ -432,18 +459,53 @@ function pumpCovers() {
   // trois recherches Google Books en parallèle au maximum
   while (coverWorkers < 3 && coverQueue.length) { coverWorkers++; coverWorker().finally(() => coverWorkers--); }
 }
+// Vérifie qu'une adresse donne une vraie image (Amazon renvoie 1 pixel, la BnF une erreur).
+function probeImage(url, ms = 12000) {
+  return new Promise((resolve) => {
+    const img = new Image(); const t = setTimeout(() => resolve(false), ms);
+    img.onload = () => { clearTimeout(t); resolve(img.naturalWidth >= 20); };
+    img.onerror = () => { clearTimeout(t); resolve(false); };
+    img.src = url;
+  });
+}
+async function googleCover(ean) {
+  const j = await fetchJSON(`https://www.googleapis.com/books/v1/volumes?q=isbn:${ean}`);
+  const t = j.items?.[0]?.volumeInfo?.imageLinks?.thumbnail;
+  return t ? t.replace('http://', 'https://').replace('&edge=curl', '') : '';
+}
+// Toutes les sources, dans l'ordre ; `skip` = adresses à ne pas reprendre.
+async function findCover(a, { skip = [], from = 0 } = {}) {
+  const steps = [
+    ...coverCandidates(a).map((u) => async () => u),
+    async () => (await bnfByISBN(a.ean))?.cover || '',
+    async () => googleCover(a.ean),
+  ].slice(from);
+  let reachable = false;
+  for (const step of steps) {
+    let url = '';
+    try { url = await step(); reachable = true; } catch { continue; }
+    if (url && !skip.includes(url) && (await probeImage(url))) return url;
+  }
+  if (!reachable) throw new Error('hors ligne');
+  return '';
+}
+function showCover(a) {
+  document.querySelectorAll(`[data-id="${a.id}"]`).forEach((el) => {
+    if (!el.classList.contains('cover')) return;
+    const img = document.createElement('img'); img.className = el.className.replace(' ph', ''); img.alt = ''; img.src = coverSrc(a);
+    img.dataset.id = a.id; el.replaceWith(img);
+  });
+}
 async function coverWorker() {
   while (coverQueue.length) {
     const a = coverQueue.shift();
     try {
-      const j = await fetchJSON(`https://www.googleapis.com/books/v1/volumes?q=isbn:${a.ean}`);
-      const t = j.items?.[0]?.volumeInfo?.imageLinks?.thumbnail;
-      a.coverURL = t ? t.replace('http://', 'https://').replace('&edge=curl', '') : '-';
+      // Open Library et Amazon ont déjà échoué : BnF puis Google Books
+      const url = await findCover(a, { from: coverCandidates(a).length });
+      a.coverURL = url || '-';
       await DB.put('albums', a);
-      if (t) document.querySelectorAll(`.ph[data-id="${a.id}"]`).forEach((ph) => {
-        const img = document.createElement('img'); img.className = ph.className.replace(' ph', ''); img.src = a.coverURL; img.alt = ''; ph.replaceWith(img);
-      });
-    } catch { coverQueue.length = 0; return; } // quota ou hors ligne : on réessaiera plus tard
+      if (url) showCover(a);
+    } catch { coverQueue.length = 0; return; } // hors ligne : on réessaiera plus tard
     await new Promise((r) => setTimeout(r, 150));
   }
 }
@@ -553,6 +615,8 @@ function renderSeries(name) {
       <div>${s.owned.length} album(s) · ${read} lu(s)</div>${stars(s.info.rating)}
       ${miss.length ? `<div class="badge warn">Manquants : ${miss.join(', ')}</div>` : ''}</div></div>
     <form class="edit list" id="sform">
+      <label><span>Nom de la série (tape le nom d'une autre série pour les réunir)</span><input name="seriesName" list="series-names" value="${esc(name)}" autocomplete="off"></label>
+      <datalist id="series-names">${[...S.series.keys()].filter((n) => n !== name).sort((x, y) => fold(x).localeCompare(fold(y))).map((n) => `<option value="${esc(n)}">`).join('')}</datalist>
       <div class="grid2">
         <label><span id="tv-label">${tvLabel(s.info)}</span><input name="totalVolumes" inputmode="numeric" value="${esc(knownTotal(s.info) ?? '')}" placeholder="?"></label>
         <label><span>Catégorie</span><select name="category">${[...new Set([...CATEGORIES, s.info.category])].map((c) => `<option${c === s.info.category ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select></label>
@@ -571,6 +635,16 @@ function renderSeries(name) {
   renderAddTomes(name);
   $('#sform').addEventListener('change', async (e) => {
     const f = e.currentTarget;
+    if (e.target.name === 'seriesName') {
+      const target = e.target.value.trim();
+      if (!target || target === name) return;
+      const existing = [...S.series.keys()].find((n) => n !== name && fold(n) === fold(target));
+      if (existing && !confirm(`Réunir « ${name} » avec la série « ${existing} » ? Les ${s.albums.length} album(s) y seront déplacés.`)) { e.target.value = name; return; }
+      const newName = await renameSeries(name, existing || target);
+      toast(existing ? 'Séries réunies' : 'Série renommée');
+      location.replace('#/series/' + encodeURIComponent(newName));
+      return;
+    }
     s.info.totalVolumes = int(f.totalVolumes.value);
     s.info.category = f.category.value;
     s.info.isFinished = f.isFinished.checked;
@@ -682,6 +756,26 @@ function renderAddTomes(name) {
   $('#add-wish')?.addEventListener('click', () => add(false));
 }
 
+async function renameSeries(oldName, newName) {
+  const from = seriesOf(oldName);
+  const into = S.series.get(newName);
+  const moved = S.albums.filter((a) => a.seriesName === oldName);
+  moved.forEach((a) => (a.seriesName = newName));
+  if (into) {
+    into.totalVolumes = Math.max(into.totalVolumes || 0, from.totalVolumes || 0) || null;
+    into.rating ??= from.rating; into.review ||= from.review;
+    delete into.checkedAt; delete into.volumes; // à revérifier avec ses nouveaux albums
+  } else {
+    S.series.set(newName, { ...from, name: newName, checkedAt: undefined, volumes: undefined });
+  }
+  S.series.delete(oldName); S.seriesHits.delete(oldName); S.seriesHits.delete(newName);
+  await DB.del('series', oldName);
+  await DB.put('series', S.series.get(newName));
+  await DB.put('albums', moved);
+  markChanged();
+  return newName;
+}
+
 function renderAlbum(id) {
   const a = albumById(id);
   if (!a) { location.hash = '#/albums'; return; }
@@ -706,6 +800,7 @@ function renderAlbum(id) {
     <div class="actions">
       <label class="btn secondary small" for="cover-file">📷 ${a.coverPhoto ? 'Changer la photo de couverture' : 'Photographier la couverture'}</label>
       ${a.coverPhoto ? '<button class="btn secondary small" id="cover-remove">Retirer la photo</button>' : ''}
+      ${a.ean ? `<button class="btn secondary small" id="cover-search">🔎 ${coverSrc(a) && !a.coverPhoto ? 'Chercher une autre couverture' : 'Rechercher la couverture'}</button>` : ''}
       <input type="file" id="cover-file" accept="image/*" capture="environment" hidden>
     </div>
     <div class="list kv">${rows.map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join('')}</div>
@@ -713,6 +808,16 @@ function renderAlbum(id) {
   $('#cover-file').addEventListener('change', async (e) => {
     const f = e.target.files[0]; if (!f) return;
     try { await setCoverPhoto(a, f); toast('Couverture enregistrée'); } catch { toast("Impossible de lire cette photo"); }
+    renderAlbum(id);
+  });
+  $('#cover-search')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget; btn.disabled = true; btn.textContent = 'Recherche en cours…';
+    try {
+      const current = a.coverPhoto ? [] : [a.coverURL].filter((x) => x && x !== '-');
+      const url = await findCover(a, { skip: current });
+      if (url) { delete a.coverPhoto; a.coverURL = url; await saveAlbum(a); toast('Couverture trouvée'); }
+      else toast(current.length ? "Pas d'autre couverture trouvée" : 'Aucune couverture trouvée : tu peux la prendre en photo', 3500);
+    } catch { toast('Pas de connexion : réessaie plus tard'); }
     renderAlbum(id);
   });
   $('#cover-remove')?.addEventListener('click', async () => { delete a.coverPhoto; await saveAlbum(a); renderAlbum(id); });
@@ -854,52 +959,22 @@ function volumeFrom(title, name) {
   if (m.tome == null || m.tome < 1 || m.tome > 300) return null;
   return { tome: m.tome, title: m.title };
 }
-// BnF, notices UNIMARC : la zone 461 donne la série ($t) et le numéro du tome ($v), la zone 225 sert de secours.
+// Tomes d'une série à la BnF : zone 461 (série $t, numéro $v), 225 en secours.
 async function bnfVolumes(name) {
-  const key = fold(name).replace(/[^a-z0-9]+/g, ' ').trim();
-  const q = encodeURIComponent(`bib.title all "${name}" and bib.doctype any "a"`);
-  const out = [];
+  const norm = (x) => fold(x).replace(/[^a-z0-9]+/g, ' ').trim().replace(/^(les aventures de |le |la |les |l )/, '');
+  const key = norm(name);
+  const query = `bib.title all "${name}" and bib.doctype any "a"`;
   // la BnF met souvent 10 à 20 secondes à répondre : délai large et un second essai
-  const once = async (start) => {
-    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 60000);
-    try {
-      const r = await fetch(`https://catalogue.bnf.fr/api/SRU?version=1.2&operation=searchRetrieve&query=${q}&recordSchema=unimarcxchange&maximumRecords=200&startRecord=${start}`, { signal: ctl.signal });
-      if (!r.ok) throw new Error('BnF ' + r.status);
-      const xml = new DOMParser().parseFromString(await r.text(), 'application/xml');
-      if (!xml.getElementsByTagNameNS('*', 'numberOfRecords').length) throw new Error('BnF : réponse illisible');
-      return xml;
-    } finally { clearTimeout(t); }
-  };
-  const page = (start) => once(start).catch(() => new Promise((r) => setTimeout(r, 1500)).then(() => once(start)));
-  // première page, puis les suivantes en parallèle (1 000 notices au plus)
+  const page = (start) => bnfQuery(query, 200, start).catch(() => new Promise((r) => setTimeout(r, 1500)).then(() => bnfQuery(query, 200, start)));
   const first = await page(1);
-  const total = parseInt([...first.getElementsByTagNameNS('*', 'numberOfRecords')][0]?.textContent || '0', 10);
-  const starts = []; for (let st = 201; st <= Math.min(total, 1000); st += 200) starts.push(st);
-  const docs = [first, ...(await Promise.all(starts.map((st) => page(st).catch(() => null)))).filter(Boolean)];
-  for (const xml of docs) {
-    const MX = 'info:lc/xmlns/marcxchange-v2';
-    const recs = [...xml.getElementsByTagNameNS(MX, 'record')];
-    for (const rec of recs) {
-      const fields = (tag) => [...rec.getElementsByTagNameNS(MX, 'datafield')].filter((d) => d.getAttribute('tag') === tag);
-      const sub = (df, code) => [...df.getElementsByTagNameNS(MX, 'subfield')].filter((x) => x.getAttribute('code') === code).map((x) => x.textContent.trim()).join(' ');
-      let tome = null;
-      for (const [tag, tc, vc] of [['461', 't', 'v'], ['225', 'a', 'v']]) {
-        for (const df of fields(tag)) {
-          const st = fold(sub(df, tc)).replace(/[^a-z0-9]+/g, ' ').trim();
-          const v = sub(df, vc).replace(/[\[\]\s]/g, '');
-          if ((st === key || st === 'les aventures de ' + key) && /^\d{1,3}$/.test(v)) { tome = parseInt(v, 10); break; }
-        }
-        if (tome != null) break;
-      }
-      if (tome == null || tome < 1) continue;
-      const f200 = fields('200')[0];
-      const isbn = ISBN.to13((fields('010').map((d) => sub(d, 'a')).find(Boolean) || ''));
-      const dateRaw = [...fields('214'), ...fields('210')].map((d) => sub(d, 'd')).find(Boolean) || '';
-      const pub = [...fields('214'), ...fields('210')].map((d) => sub(d, 'c')).find(Boolean) || '';
-      const authors = [...fields('700'), ...fields('701'), ...fields('702')].slice(0, 3).map((d) => `${sub(d, 'b')} ${sub(d, 'a')}`.trim()).filter(Boolean).join(', ');
-      out.push({ tome, title: f200 ? sub(f200, 'a') : '', isbn: /^\d{13}$/.test(isbn) ? isbn : '', date: normalizeDate(dateRaw),
-        publisher: pub, authors, cover: '', source: 'BnF' });
-    }
+  const starts = []; for (let st = 201; st <= Math.min(first.total, 1000); st += 200) starts.push(st);
+  const pages = [first, ...(await Promise.all(starts.map((st) => page(st).catch(() => null)))).filter(Boolean)];
+  const out = [];
+  for (const rec of pages.flatMap((pg) => pg.records)) {
+    const ser = rec.series.find((x) => x.v != null && x.v >= 1 && norm(x.name) === key);
+    if (!ser) continue;
+    out.push({ tome: ser.v, title: rec.title, isbn: /^\d{13}$/.test(rec.isbn) ? rec.isbn : '', date: rec.date,
+      publisher: rec.publisher, authors: rec.authors, cover: rec.cover, source: 'BnF' });
   }
   // plusieurs éditions d'un même tome : on garde la plus récente
   out.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
@@ -956,6 +1031,11 @@ async function findSeriesVolumes(name) {
 async function refreshSeriesVolumes(name) {
   const { items, answered } = await findSeriesVolumes(name);
   const info = seriesOf(name);
+  // albums de la série sans numéro de tome : on le reprend du catalogue d'après l'ISBN
+  const fix = S.albums.filter((x) => x.seriesName === name && x.tome == null && x.ean)
+    .map((x) => [x, items.find((v) => v.isbn === x.ean)]).filter(([, v]) => v);
+  for (const [x, v] of fix) { x.tome = v.tome; if (!x.title) x.title = v.title; }
+  if (fix.length) await DB.put('albums', fix.map(([x]) => x));
   const top = items.length ? Math.max(...items.map((v) => v.tome)) : 0;
   const bnfOK = answered.includes('BnF');
   if (bnfOK) {
