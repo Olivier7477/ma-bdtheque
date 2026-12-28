@@ -1,6 +1,6 @@
 'use strict';
 // À augmenter à chaque mise en ligne (et VERSION dans sw.js).
-const APP_VERSION = '1.0.8';
+const APP_VERSION = '1.0.9';
 /* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
 
 // ---------- Utilitaires ----------
@@ -750,7 +750,7 @@ function renderAddTomes(name) {
       if (top > s.totalVolumes) { s.totalVolumes = top; await saveSeries(s); }
     }
     toast(`${chosen.length} tome(s) ajouté(s) ${owned ? 'à ta collection' : 'aux souhaits'}`);
-    const y = window.scrollY; renderSeries(name); window.scrollTo(0, y);
+    const y = view().scrollTop; renderSeries(name); view().scrollTop = y;
   };
   $('#add-owned')?.addEventListener('click', () => add(true));
   $('#add-wish')?.addEventListener('click', () => add(false));
@@ -797,18 +797,43 @@ function renderAlbum(id) {
       ${a.isOwned ? '' : '<button class="btn" id="bought">Acheté</button>'}
       <a class="btn secondary" href="#/edit/${a.id}">Modifier</a>
     </div>
-    <div class="actions">
-      <label class="btn secondary small" for="cover-file">📷 ${a.coverPhoto ? 'Changer la photo de couverture' : 'Photographier la couverture'}</label>
-      ${a.coverPhoto ? '<button class="btn secondary small" id="cover-remove">Retirer la photo</button>' : ''}
-      ${a.ean ? `<button class="btn secondary small" id="cover-search">🔎 ${coverSrc(a) && !a.coverPhoto ? 'Chercher une autre couverture' : 'Rechercher la couverture'}</button>` : ''}
+    <h3 class="section-title">Couverture</h3>
+    <div class="cover-actions">
+      ${a.ean ? `<button class="btn secondary small" id="cover-search">🔎 ${coverSrc(a) && !a.coverPhoto ? 'Autre couverture' : 'Rechercher'}</button>` : ''}
+      <button class="btn secondary small" id="cover-paste">📋 Coller une image</button>
+      <label class="btn secondary small" for="cover-pick">🖼️ Choisir une image</label>
+      <label class="btn secondary small" for="cover-file">📷 Prendre en photo</label>
+      ${a.coverPhoto ? '<button class="btn secondary small" id="cover-remove">Retirer mon image</button>' : ''}
       <input type="file" id="cover-file" accept="image/*" capture="environment" hidden>
+      <input type="file" id="cover-pick" accept="image/*" hidden>
     </div>
     <div class="list kv">${rows.map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join('')}</div>
     ${a.review ? `<h3 class="section-title">Mon avis</h3><div class="list" style="padding:12px">${esc(a.review)}</div>` : ''}`;
-  $('#cover-file').addEventListener('change', async (e) => {
+  const useImage = async (e) => {
     const f = e.target.files[0]; if (!f) return;
-    try { await setCoverPhoto(a, f); toast('Couverture enregistrée'); } catch { toast("Impossible de lire cette photo"); }
+    try { await setCoverPhoto(a, f); toast('Couverture enregistrée'); } catch { toast("Impossible de lire cette image"); }
     renderAlbum(id);
+  };
+  $('#cover-file').addEventListener('change', useImage);
+  $('#cover-pick').addEventListener('change', useImage);
+  // Coller : une image copiée (appui long › Copier sur un site), ou l'adresse d'une image.
+  $('#cover-paste').addEventListener('click', async () => {
+    try {
+      if (!navigator.clipboard?.read) throw new Error('presse-papiers indisponible');
+      for (const item of await navigator.clipboard.read()) {
+        const type = item.types.find((t) => t.startsWith('image/'));
+        if (type) { await setCoverPhoto(a, await item.getType(type)); toast('Couverture collée'); renderAlbum(id); return; }
+        if (item.types.includes('text/plain')) {
+          const text = (await (await item.getType('text/plain')).text()).trim();
+          if (/^https:\/\/\S+$/.test(text) && (await probeImage(text))) {
+            delete a.coverPhoto; a.coverURL = text; await saveAlbum(a); toast('Couverture enregistrée'); renderAlbum(id); return;
+          }
+        }
+      }
+      toast("Rien à coller : sur le site, appuie longuement sur l'image puis « Copier »", 4000);
+    } catch (err) {
+      if (err?.name !== 'NotAllowedError') toast("Impossible de lire le presse-papiers : enregistre l'image puis utilise « Choisir une image »", 4500);
+    }
   });
   $('#cover-search')?.addEventListener('click', async (e) => {
     const btn = e.currentTarget; btn.disabled = true; btn.textContent = 'Recherche en cours…';
@@ -1317,7 +1342,7 @@ function route() {
   if (!S.ready) return;
   const [, page, arg] = (location.hash || '#/albums').split('/');
   const a = arg && decodeURIComponent(arg);
-  window.scrollTo(0, 0);
+  view().scrollTop = 0;
   switch (page) {
     case 'series': return renderSeries(a);
     case 'album': return renderAlbum(a);
@@ -1360,6 +1385,14 @@ async function start() {
 }
 
 window.addEventListener('hashchange', route);
+// Saisie : on masque la barre d'onglets et le bouton de scan, et on garde le champ visible au-dessus du clavier.
+const isField = (el) => el && el.matches?.('input:not([type=checkbox]):not([type=file]), textarea, select');
+document.addEventListener('focusin', (e) => {
+  if (!isField(e.target) || e.target.closest('#scanner')) return;
+  document.body.classList.add('typing');
+  setTimeout(() => e.target.scrollIntoView({ block: 'center', behavior: 'smooth' }), 350);
+});
+document.addEventListener('focusout', () => setTimeout(() => { if (!isField(document.activeElement)) document.body.classList.remove('typing'); }, 100));
 $('#back').addEventListener('click', () => (history.length > 1 ? history.back() : (location.hash = '#/albums')));
 $('#settings-btn').addEventListener('click', () => (location.hash = '#/settings'));
 $('#scan-fab').addEventListener('click', () => Scanner.open());
