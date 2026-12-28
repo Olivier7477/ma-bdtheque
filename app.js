@@ -1,6 +1,6 @@
 'use strict';
 // À augmenter à chaque mise en ligne (et VERSION dans sw.js).
-const APP_VERSION = '1.0.12';
+const APP_VERSION = '1.0.13';
 /* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
 
 // ---------- Utilitaires ----------
@@ -1030,19 +1030,32 @@ function volumeFrom(title, name) {
   return { tome: m.tome, title: m.title };
 }
 // Tomes d'une série à la BnF : zone 461 (série $t, numéro $v), 225 en secours.
+// Le nom de la série chez la BnF peut différer du tien (« Complots » / « Complot ») : on le lit d'abord
+// dans les notices de deux de tes albums (par ISBN), puis on cherche sous les deux noms.
 async function bnfVolumes(name) {
   const norm = (x) => fold(x).replace(/[^a-z0-9]+/g, ' ').trim().replace(/^(les aventures de |le |la |les |l )/, '');
-  const key = norm(name);
-  const query = `bib.title all "${name}" and bib.doctype any "a"`;
-  // la BnF met souvent 10 à 20 secondes à répondre : délai large et un second essai
-  const page = (start) => bnfQuery(query, 200, start).catch(() => new Promise((r) => setTimeout(r, 1500)).then(() => bnfQuery(query, 200, start)));
-  const first = await page(1);
-  const starts = []; for (let st = 201; st <= Math.min(first.total, 1000); st += 200) starts.push(st);
-  const pages = [first, ...(await Promise.all(starts.map((st) => page(st).catch(() => null)))).filter(Boolean)];
-  const out = [];
-  for (const rec of pages.flatMap((pg) => pg.records)) {
-    const ser = rec.series.find((x) => x.v != null && x.v >= 1 && norm(x.name) === key);
+  const names = new Map([[norm(name), name]]);
+  const eans = S.albums.filter((a) => a.seriesName === name && /^\d{13}$/.test(a.ean || '')).map((a) => a.ean).slice(0, 2);
+  const mine = await Promise.all(eans.map((e) => bnfByISBN(e).catch(() => null)));
+  for (const rec of mine.filter(Boolean)) {
+    for (const sr of rec.series) if (sr.v != null && !names.has(norm(sr.name))) names.set(norm(sr.name), sr.name);
+  }
+  const keys = new Set(names.keys());
+  const search = async (label) => {
+    const query = `bib.title all "${label}" and bib.doctype any "a"`;
+    // la BnF met souvent 10 à 20 secondes à répondre : délai large et un second essai
+    const page = (start) => bnfQuery(query, 200, start).catch(() => new Promise((r) => setTimeout(r, 1500)).then(() => bnfQuery(query, 200, start)));
+    const first = await page(1);
+    const starts = []; for (let st = 201; st <= Math.min(first.total, 1000); st += 200) starts.push(st);
+    return [first, ...(await Promise.all(starts.map((st) => page(st).catch(() => null)))).filter(Boolean)].flatMap((pg) => pg.records);
+  };
+  const labels = [...names.values()].slice(0, 3);
+  const results = await Promise.all(labels.map((l, k) => (k === 0 ? search(l) : search(l).catch(() => []))));
+  const out = []; const seen = new Set();
+  for (const rec of results.flat()) {
+    const ser = rec.series.find((x) => x.v != null && x.v >= 1 && keys.has(norm(x.name)));
     if (!ser) continue;
+    const sig = rec.isbn || rec.ark; if (sig && seen.has(sig)) continue; if (sig) seen.add(sig);
     out.push({ tome: ser.v, title: rec.title, isbn: /^\d{13}$/.test(rec.isbn) ? rec.isbn : '', date: rec.date,
       publisher: rec.publisher, authors: rec.authors, cover: rec.cover, source: 'BnF' });
   }
