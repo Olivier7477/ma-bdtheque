@@ -1,6 +1,6 @@
 'use strict';
 // À augmenter à chaque mise en ligne (et VERSION dans sw.js).
-const APP_VERSION = '1.0.11';
+const APP_VERSION = '1.0.12';
 /* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
 
 // ---------- Utilitaires ----------
@@ -550,13 +550,18 @@ function backupDue() {
   return changed > lastBackup() && Date.now() - lastBackup() > 7 * 864e5;
 }
 async function backup() {
-  const file = new File([backupJSON()], BACKUP_NAME, { type: 'application/json' });
-  if (navigator.canShare?.({ files: [file] })) {
-    try { await navigator.share({ files: [file] }); }
+  // deux fichiers : la sauvegarde complète (avec images) et le CSV au format Bubble
+  const files = [new File([backupJSON()], BACKUP_NAME, { type: 'application/json' }),
+    new File(['\uFEFF' + exportCSV()], 'ma-bdtheque-sauvegarde.csv', { type: 'text/csv' })];
+  if (navigator.canShare?.({ files })) {
+    try { await navigator.share({ files }); }
     catch (err) { if (err.name === 'AbortError') return false; throw err; }
   } else {
-    const url = URL.createObjectURL(file); const link = document.createElement('a');
-    link.href = url; link.download = BACKUP_NAME; link.click(); setTimeout(() => URL.revokeObjectURL(url), 5000);
+    for (const file of files) {
+      const url = URL.createObjectURL(file); const link = document.createElement('a');
+      link.href = url; link.download = file.name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 5000);
+      await new Promise((r) => setTimeout(r, 400));
+    }
   }
   localStorage.setItem('lastBackup', String(Date.now()));
   return true;
@@ -1236,7 +1241,7 @@ async function renderSettings() {
     <div class="list" style="padding:12px">
       <p style="margin-top:0">${lastBackup() ? `Dernière sauvegarde : ${esc(frDate(new Date(lastBackup())))}.` : 'Aucune sauvegarde pour le moment.'}
         Dans la feuille de partage, choisis <b>Enregistrer dans Fichiers</b> › <b>iCloud Drive</b>, puis <b>Remplacer</b> s'il y a déjà une sauvegarde.
-        La sauvegarde contient toute ta collection, y compris les couvertures que tu as ajoutées toi-même.
+        La sauvegarde crée deux fichiers : <b>.json</b>, toute ta collection y compris les couvertures que tu as ajoutées toi-même, et <b>.csv</b>, au format Bubble (sans images).
         Pour restaurer, importe ce fichier ci-dessus.</p>
       <button class="btn block" id="backup-now">Sauvegarder dans iCloud Drive</button>
       <button class="btn block secondary" id="export-csv">Exporter au format CSV (Bubble, sans images)</button>
