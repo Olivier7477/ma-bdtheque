@@ -1,6 +1,6 @@
 'use strict';
 // À augmenter à chaque mise en ligne (et VERSION dans sw.js).
-const APP_VERSION = '1.0.10';
+const APP_VERSION = '1.0.11';
 /* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
 
 // ---------- Utilitaires ----------
@@ -511,7 +511,37 @@ async function coverWorker() {
 }
 
 // ---------- Sauvegarde (fichier CSV, par ex. dans iCloud Drive) ----------
-const BACKUP_NAME = 'ma-bdtheque-sauvegarde.csv';
+const BACKUP_NAME = 'ma-bdtheque-sauvegarde.json';
+// Sauvegarde complète : albums (avec les images ajoutées à la main) et séries.
+function backupJSON() {
+  return JSON.stringify({ app: 'ma-bdtheque', format: 1, version: APP_VERSION, savedAt: new Date().toISOString(),
+    albums: S.albums, series: [...S.series.values()] });
+}
+async function importBackup(data) {
+  if (data?.app !== 'ma-bdtheque' || !Array.isArray(data.albums)) throw new Error("Ce fichier n'est pas une sauvegarde de Ma BDthèque.");
+  const byId = new Map(S.albums.map((a) => [a.id, a]));
+  const byBubble = new Map(S.albums.filter((a) => a.bubbleID).map((a) => [a.bubbleID, a]));
+  const byEAN = new Map(S.albums.filter((a) => a.ean).map((a) => [a.ean, a]));
+  const sum = { created: 0, updated: 0, wish: 0, series: 0, photos: 0 };
+  const changed = [];
+  for (const raw of data.albums) {
+    const cur = byId.get(raw.id) || (raw.bubbleID && byBubble.get(raw.bubbleID)) || (raw.ean && byEAN.get(raw.ean));
+    const a = newAlbum({ ...raw, id: cur?.id || raw.id || uid() });
+    if (cur) { Object.assign(cur, a); changed.push(cur); sum.updated++; } else { S.albums.push(a); changed.push(a); sum.created++; }
+    if (!a.isOwned) sum.wish++;
+    if (a.coverPhoto) sum.photos++;
+  }
+  for (const sr of data.series || []) {
+    if (!sr?.name) continue;
+    if (!S.series.has(sr.name)) sum.series++;
+    S.series.set(sr.name, { ...(S.series.get(sr.name) || {}), ...sr });
+  }
+  S.albums.forEach((a) => seriesOf(a.seriesName));
+  await DB.put('albums', changed);
+  await DB.put('series', [...S.series.values()]);
+  markChanged();
+  return sum;
+}
 function markChanged() { localStorage.setItem('lastChange', String(Date.now())); }
 const lastBackup = () => Number(localStorage.getItem('lastBackup') || 0);
 function backupDue() {
@@ -520,7 +550,7 @@ function backupDue() {
   return changed > lastBackup() && Date.now() - lastBackup() > 7 * 864e5;
 }
 async function backup() {
-  const file = new File(['\uFEFF' + exportCSV()], BACKUP_NAME, { type: 'text/csv' });
+  const file = new File([backupJSON()], BACKUP_NAME, { type: 'application/json' });
   if (navigator.canShare?.({ files: [file] })) {
     try { await navigator.share({ files: [file] }); }
     catch (err) { if (err.name === 'AbortError') return false; throw err; }
@@ -1197,17 +1227,19 @@ async function renderSettings() {
     <div class="notice ok">Ta collection est enregistrée uniquement sur cet appareil (${S.albums.length} albums)${persisted ? ', en stockage protégé' : ''}. Sauvegarde-la régulièrement dans iCloud Drive (ci-dessous).</div>
     <h3 class="section-title">Importer</h3>
     <div class="list" style="padding:12px">
-      <p style="margin-top:0">Choisis ton export Bubble (bubblebd.com › Paramètres de la collection › Exporter ma collection) ou un CSV exporté par cette app. Tu peux réimporter sans créer de doublons.</p>
-      <label class="btn block" for="file">Choisir un fichier CSV</label>
-      <input type="file" id="file" accept=".csv,text/csv,text/plain" hidden>
+      <p style="margin-top:0">Choisis ton export Bubble (bubblebd.com › Paramètres de la collection › Exporter ma collection) ou une sauvegarde de cette app (fichier .json, ou .csv pour les anciennes). Tu peux réimporter sans créer de doublons.</p>
+      <label class="btn block" for="file">Choisir un fichier</label>
+      <input type="file" id="file" accept=".csv,.json,text/csv,text/plain,application/json" hidden>
       <p id="import-result" class="muted"></p>
     </div>
     <h3 class="section-title">Sauvegarde iCloud Drive</h3>
     <div class="list" style="padding:12px">
       <p style="margin-top:0">${lastBackup() ? `Dernière sauvegarde : ${esc(frDate(new Date(lastBackup())))}.` : 'Aucune sauvegarde pour le moment.'}
         Dans la feuille de partage, choisis <b>Enregistrer dans Fichiers</b> › <b>iCloud Drive</b>, puis <b>Remplacer</b> s'il y a déjà une sauvegarde.
+        La sauvegarde contient toute ta collection, y compris les couvertures que tu as ajoutées toi-même.
         Pour restaurer, importe ce fichier ci-dessus.</p>
       <button class="btn block" id="backup-now">Sauvegarder dans iCloud Drive</button>
+      <button class="btn block secondary" id="export-csv">Exporter au format CSV (Bubble, sans images)</button>
     </div>
     <h3 class="section-title">Couvertures</h3>
     <div class="list" style="padding:12px">
@@ -1221,13 +1253,22 @@ async function renderSettings() {
     const file = e.target.files[0]; if (!file) return;
     $('#import-result').textContent = 'Import en cours…';
     try {
-      const s = await importCSV(await file.text());
-      $('#import-result').textContent = `${s.created} album(s) ajouté(s)${s.updated ? `, ${s.updated} mis à jour` : ''}${s.wish ? `, dont ${s.wish} en souhaits` : ''}, ${s.series} nouvelle(s) série(s).`;
+      const text = await file.text();
+      const json = /^\s*\{/.test(text) ? JSON.parse(text) : null;
+      const s = json ? await importBackup(json) : await importCSV(text);
+      $('#import-result').textContent = `${s.created} album(s) ajouté(s)${s.updated ? `, ${s.updated} mis à jour` : ''}${s.wish ? `, dont ${s.wish} en souhaits` : ''}, ${s.series} nouvelle(s) série(s)${s.photos ? `, ${s.photos} image(s) de couverture` : ''}.`;
       navigator.storage?.persist?.();
     } catch (err) { $('#import-result').textContent = err.message; }
     e.target.value = '';
   });
   wireBackup(renderSettings);
+  $('#export-csv').addEventListener('click', async () => {
+    const name = `ma-bdtheque-${new Date().toISOString().slice(0, 10)}.csv`;
+    const file = new File(['\uFEFF' + exportCSV()], name, { type: 'text/csv' });
+    if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); } catch { /* annulé */ } return; }
+    const url = URL.createObjectURL(file); const link = document.createElement('a');
+    link.href = url; link.download = name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 5000);
+  });
   $('#retry-covers').addEventListener('click', async () => {
     const list = S.albums.filter((a) => a.coverURL === '-'); list.forEach((a) => { a.coverURL = ''; coverStage.delete(a.id); });
     await DB.put('albums', list); toast(`${list.length} couverture(s) à rechercher en parcourant la collection`);
