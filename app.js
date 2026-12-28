@@ -1,6 +1,6 @@
 'use strict';
 // À augmenter à chaque mise en ligne (et VERSION dans sw.js).
-const APP_VERSION = '1.0.9';
+const APP_VERSION = '1.0.10';
 /* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
 
 // ---------- Utilitaires ----------
@@ -820,17 +820,27 @@ function renderAlbum(id) {
   $('#cover-paste').addEventListener('click', async () => {
     try {
       if (!navigator.clipboard?.read) throw new Error('presse-papiers indisponible');
+      const urls = []; let sawLink = false;
       for (const item of await navigator.clipboard.read()) {
         const type = item.types.find((t) => t.startsWith('image/'));
         if (type) { await setCoverPhoto(a, await item.getType(type)); toast('Couverture collée'); renderAlbum(id); return; }
-        if (item.types.includes('text/plain')) {
-          const text = (await (await item.getType('text/plain')).text()).trim();
-          if (/^https:\/\/\S+$/.test(text) && (await probeImage(text))) {
-            delete a.coverPhoto; a.coverURL = text; await saveAlbum(a); toast('Couverture enregistrée'); renderAlbum(id); return;
-          }
+        // image dans un lien : le presse-papiers contient souvent le HTML avec l'adresse de l'image
+        if (item.types.includes('text/html')) {
+          const doc = new DOMParser().parseFromString(await (await item.getType('text/html')).text(), 'text/html');
+          doc.querySelectorAll('img[src], source[srcset]').forEach((el) => urls.push(el.getAttribute('src') || el.getAttribute('srcset').split(/[\s,]+/)[0]));
+          doc.querySelectorAll('a[href]').forEach((el) => urls.push(el.getAttribute('href')));
+        }
+        for (const t of ['text/uri-list', 'text/plain']) if (item.types.includes(t)) {
+          (await (await item.getType(t)).text()).split(/\s+/).forEach((u) => urls.push(u));
         }
       }
-      toast("Rien à coller : sur le site, appuie longuement sur l'image puis « Copier »", 4000);
+      for (const u of [...new Set(urls)].filter((u) => /^https:\/\/\S+$/.test(u || ''))) {
+        if (await probeImage(u)) { delete a.coverPhoto; a.coverURL = u; await saveAlbum(a); toast('Couverture enregistrée'); renderAlbum(id); return; }
+        sawLink = true;
+      }
+      toast(sawLink
+        ? "Tu as copié le lien de la page, pas l'image. Touche d'abord l'image pour l'agrandir, puis appuie longuement dessus › « Copier ». Ou « Enregistrer dans Photos » puis « Choisir une image »."
+        : "Rien à coller : sur le site, appuie longuement sur l'image puis « Copier »", 7000);
     } catch (err) {
       if (err?.name !== 'NotAllowedError') toast("Impossible de lire le presse-papiers : enregistre l'image puis utilise « Choisir une image »", 4500);
     }
