@@ -1,6 +1,6 @@
 'use strict';
 // À augmenter à chaque mise en ligne (et VERSION dans sw.js).
-const APP_VERSION = '1.0.14';
+const APP_VERSION = '1.0.15';
 /* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
 
 // ---------- Utilitaires ----------
@@ -128,6 +128,7 @@ function newAlbum(fields = {}) {
 
 async function saveAlbum(a) {
   if (!a.seriesName) a.seriesName = a.title || 'Sans série';
+  a.updatedAt = new Date().toISOString();
   const i = S.albums.findIndex((x) => x.id === a.id);
   if (i >= 0) S.albums[i] = a; else S.albums.push(a);
   const s = seriesOf(a.seriesName);
@@ -514,9 +515,14 @@ async function coverWorker() {
 const BACKUP_NAME = 'ma-bdtheque-sauvegarde.json';
 // Sauvegarde complète : albums (avec les images ajoutées à la main) et séries.
 function backupJSON() {
-  return JSON.stringify({ app: 'ma-bdtheque', format: 1, version: APP_VERSION, savedAt: new Date().toISOString(),
+  return JSON.stringify({ app: 'ma-bdtheque', format: 1, version: APP_VERSION, savedAt: new Date().toISOString(), device: deviceName(),
     albums: S.albums, series: [...S.series.values()] });
 }
+function deviceName() {
+  const ua = navigator.userAgent;
+  return /iPad/.test(ua) ? 'iPad' : /iPhone/.test(ua) ? 'iPhone' : /Macintosh/.test(ua) ? (navigator.maxTouchPoints > 1 ? 'iPad' : 'Mac') : /Android/.test(ua) ? 'Android' : 'ordinateur';
+}
+const frDateTime = (d) => (d ? new Date(d).toLocaleString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
 async function importBackup(data) {
   if (data?.app !== 'ma-bdtheque' || !Array.isArray(data.albums)) throw new Error("Ce fichier n'est pas une sauvegarde de Ma BDthèque.");
   const byId = new Map(S.albums.map((a) => [a.id, a]));
@@ -526,6 +532,8 @@ async function importBackup(data) {
   const changed = [];
   for (const raw of data.albums) {
     const cur = byId.get(raw.id) || (raw.bubbleID && byBubble.get(raw.bubbleID)) || (raw.ean && byEAN.get(raw.ean));
+    // album modifié plus récemment sur cet appareil que dans le fichier : on garde celui d'ici
+    if (cur?.updatedAt && (!raw.updatedAt || cur.updatedAt > raw.updatedAt)) { sum.keptLocal = (sum.keptLocal || 0) + 1; continue; }
     const a = newAlbum({ ...raw, id: cur?.id || raw.id || uid() });
     if (cur) { Object.assign(cur, a); changed.push(cur); sum.updated++; } else { S.albums.push(a); changed.push(a); sum.created++; }
     if (!a.isOwned) sum.wish++;
@@ -539,7 +547,10 @@ async function importBackup(data) {
   S.albums.forEach((a) => seriesOf(a.seriesName));
   await DB.put('albums', changed);
   await DB.put('series', [...S.series.values()]);
-  markChanged();
+  // cet appareil est maintenant à jour au moins jusqu'à la date du fichier
+  const prev = Number(localStorage.getItem('lastChange') || 0), saved = new Date(data.savedAt || Date.now()).getTime();
+  localStorage.setItem('lastChange', String(Math.max(prev, saved)));
+  localStorage.setItem('lastImport', JSON.stringify({ at: new Date().toISOString(), savedAt: data.savedAt || '', device: data.device || '' }));
   return sum;
 }
 function markChanged() { localStorage.setItem('lastChange', String(Date.now())); }
@@ -1252,7 +1263,14 @@ async function renderSettings() {
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   view().innerHTML = `
     ${standalone ? '' : `<div class="notice"><b>Installe l'app sur l'écran d'accueil</b> : bouton Partager de Safari › « Sur l'écran d'accueil ». Safari peut effacer les données d'un site ouvert dans un onglet et pas utilisé depuis quelques semaines, mais pas celles d'une app installée.</div>`}
-    <div class="notice ok">Ta collection est enregistrée uniquement sur cet appareil (${S.albums.length} albums)${persisted ? ', en stockage protégé' : ''}. Sauvegarde-la régulièrement dans iCloud Drive (ci-dessous).</div>
+    <div class="notice ok">Ta collection est enregistrée sur cet appareil (${S.albums.length} albums)${persisted ? ', en stockage protégé' : ''}. Pour la partager entre tes appareils, sauvegarde-la dans iCloud Drive puis importe le fichier sur l'autre appareil.</div>
+    <h3 class="section-title">Où en est cet appareil</h3>
+    <div class="list kv">
+      <div>Dernière modification</div><div>${esc(frDateTime(Number(localStorage.getItem('lastChange') || 0) || null) || '—')}</div>
+      <div>Dernière sauvegarde</div><div>${esc(frDateTime(lastBackup() || null) || '—')}</div>
+      <div>Dernier import</div><div>${(() => { const li = JSON.parse(localStorage.getItem('lastImport') || 'null'); return li ? esc(`fichier du ${frDateTime(li.savedAt) || '?'}${li.device ? ` (${li.device})` : ''}, importé le ${frDateTime(li.at)}`) : '—'; })()}</div>
+      <div>Version de l'app</div><div>${APP_VERSION} <button class="btn small secondary" id="check-update">Vérifier</button></div>
+    </div>
     <h3 class="section-title">Importer</h3>
     <div class="list" style="padding:12px">
       <p style="margin-top:0">Choisis ton export Bubble (bubblebd.com › Paramètres de la collection › Exporter ma collection) ou une sauvegarde de cette app (fichier .json, ou .csv pour les anciennes). Tu peux réimporter sans créer de doublons.</p>
@@ -1283,13 +1301,32 @@ async function renderSettings() {
     try {
       const text = await file.text();
       const json = /^\s*\{/.test(text) ? JSON.parse(text) : null;
+      if (json?.savedAt) {
+        const local = Number(localStorage.getItem('lastChange') || 0);
+        const saved = new Date(json.savedAt).getTime();
+        $('#import-result').textContent = `Sauvegarde du ${frDateTime(json.savedAt)}${json.device ? ` (faite sur ${json.device})` : ''}…`;
+        if (local > saved && !confirm(`Ce fichier date du ${frDateTime(json.savedAt)}, mais cet appareil a été modifié après (le ${frDateTime(local)}).\n\nImporter quand même ? Les albums modifiés ici plus récemment seront gardés.`)) {
+          $('#import-result').textContent = 'Import annulé.'; e.target.value = ''; return;
+        }
+      }
       const s = json ? await importBackup(json) : await importCSV(text);
-      $('#import-result').textContent = `${s.created} album(s) ajouté(s)${s.updated ? `, ${s.updated} mis à jour` : ''}${s.wish ? `, dont ${s.wish} en souhaits` : ''}, ${s.series} nouvelle(s) série(s)${s.photos ? `, ${s.photos} image(s) de couverture` : ''}.`;
+      $('#import-result').textContent = `${s.created} album(s) ajouté(s)${s.updated ? `, ${s.updated} mis à jour` : ''}${s.wish ? `, dont ${s.wish} en souhaits` : ''}, ${s.series} nouvelle(s) série(s)${s.photos ? `, ${s.photos} image(s) de couverture` : ''}${s.keptLocal ? `. ${s.keptLocal} album(s) plus récent(s) sur cet appareil gardé(s)` : ''}.${json?.savedAt ? ` Fichier du ${frDateTime(json.savedAt)}${json.device ? `, fait sur ${json.device}` : ''}.` : ''}`;
       navigator.storage?.persist?.();
+      const msg = $('#import-result').textContent; await renderSettings(); $('#import-result').textContent = msg;
     } catch (err) { $('#import-result').textContent = err.message; }
     e.target.value = '';
   });
   wireBackup(renderSettings);
+  $('#check-update').addEventListener('click', async (e) => {
+    const b = e.currentTarget; b.disabled = true; b.textContent = '…';
+    try {
+      const reg = await navigator.serviceWorker?.getRegistration();
+      await reg?.update();
+      if (reg?.installing || reg?.waiting) { toast('Nouvelle version trouvée : installation…'); return; } // l'app se recharge toute seule
+      toast(`Tu as la dernière version (${APP_VERSION})`);
+    } catch { toast('Vérification impossible (hors ligne ?)'); }
+    b.disabled = false; b.textContent = 'Vérifier';
+  });
   $('#export-csv').addEventListener('click', async () => {
     const name = `ma-bdtheque-${new Date().toISOString().slice(0, 10)}.csv`;
     const file = new File(['\uFEFF' + exportCSV()], name, { type: 'text/csv' });
