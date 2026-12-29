@@ -1,6 +1,6 @@
 'use strict';
 // À augmenter à chaque mise en ligne (et VERSION dans sw.js).
-const APP_VERSION = '1.0.13';
+const APP_VERSION = '1.0.14';
 /* Ma BDthèque — web app. Toutes les données restent sur l'appareil (IndexedDB). */
 
 // ---------- Utilitaires ----------
@@ -1021,7 +1021,9 @@ function renderWishes() {
 // ---------- Tomes parus d'une série ----------
 const seriesKeyMatch = (title, name) => {
   const t = fold(title).replace(/^(les aventures de|la|le|les|l')\s*/, ''), k = fold(name).replace(/^(les aventures de|la|le|les|l')\s*/, '');
-  return t.startsWith(k);
+  if (!t.startsWith(k)) return false;
+  // « Travis Karmatronics - Tome 3 » n'est pas « Travis » : après le nom, il faut un séparateur ou un numéro de tome
+  return /^(\s*$|\s*[-–,.:(;/]|\s+(tome|t\.?\s*\d|vol|n°|\d))/.test(t.slice(k.length));
 };
 function volumeFrom(title, name) {
   if (!seriesKeyMatch(title, name)) return null;
@@ -1036,7 +1038,8 @@ async function bnfVolumes(name) {
   const norm = (x) => fold(x).replace(/[^a-z0-9]+/g, ' ').trim().replace(/^(les aventures de |le |la |les |l )/, '');
   const names = new Map([[norm(name), name]]);
   const eans = S.albums.filter((a) => a.seriesName === name && /^\d{13}$/.test(a.ean || '')).map((a) => a.ean).slice(0, 2);
-  const mine = await Promise.all(eans.map((e) => bnfByISBN(e).catch(() => null)));
+  const byISBN = (e) => bnfQuery(`bib.isbn adj "${e}"`, 3).then((r) => r.records[0] || null);
+  const mine = await Promise.all(eans.map((e) => byISBN(e).catch(() => byISBN(e)).catch(() => null)));
   for (const rec of mine.filter(Boolean)) {
     for (const sr of rec.series) if (sr.v != null && !names.has(norm(sr.name))) names.set(norm(sr.name), sr.name);
   }
@@ -1101,7 +1104,13 @@ async function findSeriesVolumes(name) {
     const vp = fold(v.publisher), va = fold(v.authors);
     return (vp && pubs.some((p) => vp.includes(p) || p.includes(vp))) || (va && names.some((n) => va.includes(n)));
   };
-  const kept = pubs.length || names.length ? all.filter(related) : all;
+  let kept = pubs.length || names.length ? all.filter(related) : all;
+  // la BnF fait foi : un tome trouvé seulement ailleurs, au-delà du dernier tome BnF (+1 pour une sortie toute récente), est écarté
+  const bnfMax = Math.max(0, ...kept.filter((v) => v.source === 'BnF').map((v) => v.tome));
+  if (bnfMax) kept = kept.filter((v) => v.source === 'BnF' || v.tome <= bnfMax + 1);
+  // pour un même tome, l'album simple passe avant une intégrale ou un coffret
+  const bundle = (v) => /int[eé]grale|cycle|coffret|tomes?\s*\d+\s*(à|a|-|et)\s*\d+/i.test(v.title || '') ? 1 : 0;
+  kept.sort((a, b) => bundle(a) - bundle(b));
   const byTome = new Map();
   for (const v of kept) {
     const cur = byTome.get(v.tome);
@@ -1120,7 +1129,8 @@ async function refreshSeriesVolumes(name) {
   for (const [x, v] of fix) { x.tome = v.tome; if (!x.title) x.title = v.title; }
   if (fix.length) await DB.put('albums', fix.map(([x]) => x));
   const top = items.length ? Math.max(...items.map((v) => v.tome)) : 0;
-  const bnfOK = answered.includes('BnF');
+  // une réponse BnF vide alors qu'on avait déjà trouvé des tomes est sans doute un raté : on ne l'écrase pas
+  const bnfOK = answered.includes('BnF') && (items.some((v) => v.sources?.includes('BnF')) || !(info.volumes || []).some((v) => v.sources?.includes('BnF')));
   if (bnfOK) {
     // la BnF a répondu : résultat fiable, on le garde pour 7 jours
     info.lastKnownTome = top || null;
